@@ -2,7 +2,7 @@
 
 Qwen Veil is a modular, privacy-focused customization suite for [Qwen Code](https://github.com/QwenLM/qwen-code) Desktop (`0.30.9`, Windows x64) built for local OpenAI-compatible inference engines (**Basalt**, **Basalt-Ada**, **Strata**, **LM Studio**, **llama.cpp**, **Ollama**, **vLLM**, or any custom OpenAI-compatible URL), featuring a customized isolated Brave integration powered by [Vercel's Agent Browser](https://github.com/vercel-labs/agent-browser).
 
-Veil installs into its own isolated working copy (`%LOCALAPPDATA%\Qwen Veil` by default) with a separate profile, workspace, and conversations folder — leaving your upstream Qwen Code Desktop installation untouched.
+Veil installs into its own isolated working copy (`%LOCALAPPDATA%\Qwen Veil` by default) with a separate profile, workspace, and conversations folder, leaving your upstream Qwen Code Desktop installation untouched.
 
 | Normal Chat (`Brave: Ask`, `Auto-save OFF`, `Strict: ON`) | Temporary Chat (`Unpersonalized`, `No history or memory writes`) |
 |---|---|
@@ -21,7 +21,7 @@ Veil installs into its own isolated working copy (`%LOCALAPPDATA%\Qwen Veil` by 
 
 ## Included skills (12)
 
-The 11 `local-*` skills are portable, offline-first `SKILL.md` workflows designed for local Python/CLI toolchains (no private helper binaries or fonts are bundled — install the underlying libraries in your working environment as needed). `agent-browser` is installed with the `browser` component.
+The 11 `local-*` skills are portable, offline-first `SKILL.md` workflows designed for local Python/CLI toolchains (no private helper binaries or fonts are bundled; install the underlying libraries in your working environment as needed). `agent-browser` is installed with the `browser` component.
 
 | Skill | Component | What it covers |
 |---|---|---|
@@ -42,7 +42,7 @@ For full component details and maintenance notes, see [INTEGRATION.md](INTEGRATI
 
 ## Requirements
 
-- **OS:** Windows x64 (regular user account — no admin rights needed)
+- **OS:** Windows x64 (regular user account, no admin rights needed)
 - **Python:** Python `3.11+` (`3.13` recommended) with `Tk` and `venv`
 - **Browser:** **Brave** (required for Isolated Brave / `agent-browser` and preferred for the offline-locked UI window; the Setup wizard checks for Brave upfront and offers a 1-click `winget install Brave.Brave` button; non-browser presets fall back to offline-locked Microsoft Edge if Brave is absent)
 - **7-Zip (`7z.exe`):** Required only when extracting `Qwen-Code-Desktop_0.30.9_x64-setup.exe` safely without running it (Setup wizard checks and offers 1-click `winget install 7zip.7zip`)
@@ -99,14 +99,14 @@ Useful CLI flags:
 
 ### Optional Windows Firewall helper (opt-in, Admin)
 
-Standalone `Veil.py` runs without admin rights and locks its Brave/Edge UI window to loopback by default. If you also run native `qwen-code-desktop.exe` (WebView2) and want OS-level outbound blocking strictly on that executable (never touching `msedgewebview2.exe`, other apps, or Brave `agent-browser`), run **`optional\Block-Qwen-Desktop-Firewall.cmd`** (`add`, `remove`, or `status`) — and **`optional\Rewind-Qwen-Desktop-Firewall.cmd`** removes the rule anytime.
+Standalone `Veil.py` runs without admin rights and locks its Brave/Edge UI window to loopback by default. If you also run native `qwen-code-desktop.exe` (WebView2) and want OS-level outbound blocking strictly on that executable (never touching `msedgewebview2.exe`, other apps, or Brave `agent-browser`), run **`optional\Block-Qwen-Desktop-Firewall.cmd`** (`add`, `remove`, or `status`). Run **`optional\Rewind-Qwen-Desktop-Firewall.cmd`** to remove the rule anytime.
 
 ## Strict tool mode (`anyOf`, default ON)
 
 When `temp` or `browser` is installed, Veil runs `chat/strict_proxy.py` on `127.0.0.1:18083` (forwarding to your configured engine in `engine.json`) with **`Strict: ON` by default**:
 - Dynamically converts incoming OpenAI `tools` (including any custom skills or MCP tools you add) into constrained `anyOf` JSON schemas with dual-rendered parameter descriptions.
 - Splits `skill` into mutually exclusive modes (`query_skills`, `load_skill`, gated `run_skill_args`), batches up to 4 independent file reads/writes, caps `skill` and shell calls at 1 per turn, retries without `chat_template_kwargs` if an engine returns HTTP `400`, and streams plain chat unconstrained on `{"calls": []}`.
-- Click **Strict: ON / OFF** in the chat bar or press **`S`** in the console anytime — even mid-run (takes effect on the next model call for both Normal Chat and Temporary Chat). State is saved in `Profile\Qwen4-Local\STRICT_TOOLS`.
+- Click **Strict: ON / OFF** in the chat bar or press **`S`** in the console anytime, even mid-run (takes effect on the next model call for both Normal Chat and Temporary Chat). State is saved in `Profile\Qwen4-Local\STRICT_TOOLS`.
 - When **OFF**, requests pass straight through to your configured engine untouched.
 
 ## Rewind or change selections
@@ -115,22 +115,22 @@ Close temporary chats, the dedicated Brave window, and the Veil window (`Window-
 
 ## Repository layout
 
-- `Qwen-Veil-Setup.cmd`, `veil_setup_gui.py` — unified Windows Setup wizard (GUI + CLI dispatcher, Brave/7-Zip preflight, engine auto-detection, official `0.30.9` verified downloader)
-- `setup_veil.py`, `check_runtime.py` — disposable-staging atomic installer, SHA-256 verifier, runtime scanner, and rewind engine
-- `Veil.py` — isolated Veil server, strict-proxy supervisor, and offline-locked Brave/Edge UI launcher
-- `patches/` — 8 feature-tagged patch specs pinned to Qwen Code Desktop `0.30.9` (including `windowsHide` fix for `0.30.9` Windows hooks)
-- `chat/` — Temporary Chat client/server fragments, attachment extractor, and `strict_proxy.py`
-- `browser/` — isolated Brave wrapper (`agent-browser`), download/approval pipe, and DuckDuckGo helper
-- `skills/` — 12 tuned `SKILL.md` skill definitions (`agent-browser` + 11 `local-*` skills)
-- `alerts/` — Windows notification hook helper and audio tone generator
-- `optional/` — opt-in Admin Windows Firewall rule + rewind scripts for native `qwen-code-desktop.exe`
-- `tests/` — menu/component installer checks (`components.py`) and browser download/approval tests (`downloads.py`)
+- `Qwen-Veil-Setup.cmd`, `veil_setup_gui.py`: unified Windows Setup wizard (GUI + CLI dispatcher, Brave/7-Zip preflight, engine auto-detection, official `0.30.9` verified downloader)
+- `setup_veil.py`, `check_runtime.py`: disposable-staging atomic installer, SHA-256 verifier, runtime scanner, and rewind engine
+- `Veil.py`: isolated Veil server, strict-proxy supervisor, and offline-locked Brave/Edge UI launcher
+- `patches/`: 8 feature-tagged patch specs pinned to Qwen Code Desktop `0.30.9` (including `windowsHide` fix for `0.30.9` Windows hooks)
+- `chat/`: Temporary Chat client/server fragments, attachment extractor, and `strict_proxy.py`
+- `browser/`: isolated Brave wrapper (`agent-browser`), download/approval pipe, and DuckDuckGo helper
+- `skills/`: 12 tuned `SKILL.md` skill definitions (`agent-browser` + 11 `local-*` skills)
+- `alerts/`: Windows notification hook helper and audio tone generator
+- `optional/`: opt-in Admin Windows Firewall rule and rewind scripts for native `qwen-code-desktop.exe`
+- `tests/`: menu/component installer checks (`components.py`) and browser download/approval tests (`downloads.py`)
 
 ## Documentation & License
 
-- [BENCHMARKS.md](BENCHMARKS.md) — 209-case tool-calling matrix, live smoke suite, real-world skill tests, and known limits
-- [INTEGRATION.md](INTEGRATION.md) — component architecture and upstream version-porting guide
-- [PRIVACY.md](PRIVACY.md) — privacy boundaries, verification commands, and test scope
-- [THIRD_PARTY.md](THIRD_PARTY.md) — upstream credits, licenses, and notices
+- [BENCHMARKS.md](BENCHMARKS.md): 209-case tool-calling matrix, live smoke suite, real-world skill tests, and known limits
+- [INTEGRATION.md](INTEGRATION.md): component architecture and upstream version-porting guide
+- [PRIVACY.md](PRIVACY.md): privacy boundaries, verification commands, and test scope
+- [THIRD_PARTY.md](THIRD_PARTY.md): upstream credits, licenses, and notices
 
 Qwen Veil's original contributions are licensed under the [Apache License, Version 2.0](LICENSE). See [THIRD_PARTY.md](THIRD_PARTY.md) for upstream terms and attribution.
