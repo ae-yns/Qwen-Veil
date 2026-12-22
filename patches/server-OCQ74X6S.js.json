@@ -1,0 +1,23 @@
+{
+  "path": "lib/chunks/server-OCQ74X6S.js",
+  "edits": [
+    {
+      "offset": 1711912,
+      "count": 0,
+      "feature": "core",
+      "text": "if(req.method===\"POST\"&&req.path===\"/local-temporary-chat\")return import_express5.default.json({limit:\"72mb\"})(req,res,next);"
+    },
+    {
+      "offset": 2269957,
+      "count": 0,
+      "feature": "core",
+      "text": "\n/*VEIL_SERVER*/\n"
+    },
+    {
+      "offset": 2273963,
+      "count": 0,
+      "feature": "core",
+      "text": "\nfunction qtcRefusedAction(name){\n const label=/^(run_shell_command|bash|shell)$/i.test(name)?\"command\":\"tool request\";\n return \"Permission decision: The user declined this specific \"+label+\" (\"+name+\"). It was not executed. Continue other permitted work. Do not retry unless the user explicitly requests it again. If asked again, request fresh approval. Never bypass approval.\";\n}\n"
+    }
+  ]
+}

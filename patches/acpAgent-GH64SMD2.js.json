@@ -1,0 +1,23 @@
+{
+  "path": "lib/chunks/acpAgent-GH64SMD2.js",
+  "edits": [
+    {
+      "offset": 217708,
+      "count": 0,
+      "feature": "core",
+      "text": "if(!isExitPlanMode&&qtcExplicitRefusal(output,offeredOptions,details)){\n   await cancel(state,details,qtcRefusedAction(request.name));return\n  }\n  "
+    },
+    {
+      "offset": 567194,
+      "count": 0,
+      "feature": "core",
+      "text": "\n  if(!isExitPlanModeTool&&!isEnterPlanModeTool&&!isAskUserQuestionTool&&qtcExplicitRefusal(output,offeredPermissionOptions,confirmationDetails)){\n   return earlyErrorResponse(new Error(qtcRefusedAction(toolName)),toolName,{status:\"cancelled\",executionStatus:\"not_started\",stopAfterPermissionCancel:false});\n  }\n  "
+    },
+    {
+      "offset": 1050297,
+      "count": 0,
+      "feature": "core",
+      "text": "\nfunction qtcRefusedAction(name){\n const label=/^(run_shell_command|bash|shell)$/i.test(name)?\"command\":\"tool request\";\n return \"Permission decision: The user declined this specific \"+label+\" (\"+name+\"). It was not executed. Continue other permitted work. Do not retry unless the user explicitly requests it again. If asked again, request fresh approval. Never bypass approval.\";\n}\nfunction qtcExplicitRefusal(output,options,details){\n return output?.outcome?.outcome===\"selected\"&&output.outcome.optionId===\"cancel\"&&\n !output._meta?.[DAEMON_PERMISSION_CANCEL_REASON_META_KEY]&&\n ![\"ask_user_question\",\"exit_plan_mode\",\"enter_plan_mode\",\"plan\"].includes(details?.type)&&\n options.some(o=>o.optionId===\"cancel\"&&o.kind===\"reject_once\");\n}\n"
+    }
+  ]
+}

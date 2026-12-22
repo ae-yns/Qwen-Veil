@@ -1,0 +1,17 @@
+{
+  "path": "lib/chunks/chunk-RHLH66SG.js",
+  "edits": [
+    {
+      "offset": 83571,
+      "count": 120,
+      "feature": "alerts",
+      "text": "const waiting=this.mediator.request(record,this.permissionTimeoutMs);\nlet stopPopup;\ntry{\n if(!appClientId&&!backgroundWorkflowApproval&&!backgroundTurn&&!goalTurnId) {\n  try{stopPopup=qLocalPendingPopup(this.mediator,record,entry,params.toolCall,options)}catch{}\n }\n return resolutionToAcpResponse(await waiting)\n}finally{stopPopup?.()}"
+    },
+    {
+      "offset": 151214,
+      "count": 0,
+      "feature": "alerts",
+      "text": "\nimport {spawn as qLocalSpawn} from \"node:child_process\";\nfunction qLocalPendingPopup(mediator,record,entry,call,options) {\n if(process.env.BASALT_DESKTOP_DUAL_REVIEW!==\"1\"||process.platform!==\"win32\"||mediator.policy!==\"first-responder\")return;\n const name=call?._meta?.toolName;\n if(typeof name!==\"string\"||!call.rawInput||typeof call.rawInput!==\"object\"||\n    /^(ask_user_question|exit_plan_mode|enter_plan_mode)$/i.test(name))return;\n if(!options.some(x=>x.kind===\"allow_once\"&&x.optionId===\"proceed_once\")||\n    !options.some(x=>x.kind===\"reject_once\"&&x.optionId===\"cancel\"))return;\n const payload=JSON.stringify({hook_event_name:\"PermissionRequest\",tool_name:name,tool_input:call.rawInput,cwd:entry.effectiveCwd||entry.workspaceCwd});\n const child=qLocalSpawn(\"VEIL_PYTHON\",\n  [\"-I\",\"-B\",\"-X\",\"utf8\",\"-x\",\"VEIL_REVIEW\",\"desktop-review\"],\n  {windowsHide:true,stdio:[\"pipe\",\"pipe\",\"ignore\"]});\n let done=false,data=\"\";\n child.on(\"error\",()=>{done=true});\n child.stdin.on(\"error\",()=>{});\n child.stdout.on(\"data\",buf=>{if(data.length<4096)data+=buf.toString(\"utf8\")});\n child.on(\"close\",code=>{\n  if(done||code!==0||!entry.pendingPermissionIds.has(record.requestId))return;\n  try{\n   const reply=JSON.parse(data).hookSpecificOutput;\n   const choice=reply?.decision?.behavior;\n   if(reply?.hookEventName!==\"PermissionRequest\"||![\"allow\",\"deny\"].includes(choice))return;\n   mediator.vote({sessionId:record.sessionId,requestId:record.requestId,clientId:\"local-review-popup\",optionId:choice===\"allow\"?\"proceed_once\":\"cancel\",receivedAtMs:Date.now(),fromLoopback:true});\n  }catch{}\n });\n child.stdin.end(payload);\n return ()=>{done=true;if(child.exitCode===null)try{child.kill()}catch{}};\n}\n"
+    }
+  ]
+}

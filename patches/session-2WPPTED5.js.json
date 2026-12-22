@@ -1,0 +1,29 @@
+{
+  "path": "lib/chunks/session-2WPPTED5.js",
+  "edits": [
+    {
+      "offset": 36840,
+      "count": 0,
+      "feature": "temp",
+      "text": "\nconst qtcD=toolCall.confirmationDetails,qtcPM=process.env.QWEN_TEMP_RULES===\"v8\"&&!requiresUserInteraction&&!qtcD.hideAlwaysAllow&&[\"exec\",\"info\",\"mcp\"].includes(qtcD.type)?this.context.config?.getPermissionManager?.():null;\nconst qtcRules=qtcPM?.addSessionAllowRule&&Array.isArray(qtcD.permissionRules)&&qtcD.permissionRules.length&&qtcD.permissionRules.every(x=>typeof x===\"string\"&&x.trim()&&!/[\\r\\n]/.test(x)&&(!/^(run_shell_command|bash|shell)$/i.test(toolCall.request.name)||/^Bash\\(.+\\)$/.test(x)))?[...qtcD.permissionRules]:[];\n"
+    },
+    {
+      "offset": 37050,
+      "count": 0,
+      "feature": "temp",
+      "text": "...(qtcRules.length?{qtcRules}:{}),"
+    },
+    {
+      "offset": 37640,
+      "count": 0,
+      "feature": "temp",
+      "text": "if(payload.qtcGrant===true&&!signal?.aborted)for(const rule of qtcRules)qtcPM.addSessionAllowRule(rule);\n"
+    },
+    {
+      "offset": 58203,
+      "count": 0,
+      "feature": "temp",
+      "text": "...process.env.QWEN_TEMP_ATTACHMENTS===\"native-v1\"&&Array.isArray(userMessage.qtcParts)?{qtcParts:userMessage.qtcParts}:{},"
+    }
+  ]
+}

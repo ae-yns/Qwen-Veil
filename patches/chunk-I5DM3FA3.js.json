@@ -1,0 +1,11 @@
+{
+  "path": "lib/chunks/chunk-I5DM3FA3.js",
+  "edits": [
+    {
+      "offset": 35979,
+      "count": 0,
+      "feature": "temp",
+      "text": "if(process.env.QWEN_TEMP_ATTACHMENTS===\"native-v1\"&&Array.isArray(options.qtcParts)){initialParts=[...options.qtcParts,...initialParts]}"
+    }
+  ]
+}

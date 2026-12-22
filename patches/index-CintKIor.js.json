@@ -1,0 +1,59 @@
+{
+  "path": "lib/web-shell/assets/index-CintKIor.js",
+  "edits": [
+    {
+      "offset": 77125,
+      "count": 0,
+      "feature": "core",
+      "text": "(typeof location!==\"undefined\"&&new URL(this.baseUrl||\"/\",location.href).origin===location.origin&&(localTemporaryClient=this)),"
+    },
+    {
+      "offset": 6319137,
+      "count": 0,
+      "feature": "browser",
+      "text": "On&&i.jsx(LocalBrowserPermControl,{btnClass:bt.toolBtn}),"
+    },
+    {
+      "offset": 7801600,
+      "count": 0,
+      "feature": "temp",
+      "text": "var qtcPendingRow;"
+    },
+    {
+      "offset": 7802908,
+      "count": 12,
+      "feature": "temp",
+      "text": "(Ce.length<se||(n===\"active\"&&qtcPendingRow&&!Ce.some(row=>row.sessionId===qtcPendingRow)))"
+    },
+    {
+      "offset": 7803121,
+      "count": 0,
+      "feature": "temp",
+      "text": "if(n===\"active\"&&qtcPendingRow){const at=Ce.findIndex(row=>row.sessionId===qtcPendingRow);if(at>=0){qtcPendingRow=undefined;Yy(W,true);Q(true);le(limit=>Math.max(limit,at+1))}}"
+    },
+    {
+      "offset": 8031755,
+      "count": 0,
+      "feature": "temp",
+      "text": "!wr&&!ao&&i.jsx(\"div\",{className:ot.newTaskNav,children:i.jsxs(\"button\",{className:ot.newChatButton,type:\"button\",title:\"Temporary chat\",\"aria-label\":\"Temporary chat\",onClick:showLocalTemporaryChat,children:[i.jsx(\"span\",{className:ot.navIcon,children:i.jsx(\"svg\",{width:16,height:16,viewBox:\"0 0 24 24\",fill:\"none\",stroke:\"currentColor\",strokeWidth:1.6,strokeLinecap:\"round\",children:i.jsx(\"path\",{d:\"M4 7a9 9 0 0 1 5-4 M13 3a9 9 0 0 1 6 3 M21 10a9 9 0 0 1-1 6 M17 19a9 9 0 0 1-9 1L3 21l1-5 M3 13v-2 M12 8v4l3 2\"})})}),(!e||ut)&&i.jsx(\"span\",{children:\"Temporary chat\"})]})}),"
+    },
+    {
+      "offset": 8724910,
+      "count": 0,
+      "feature": "temp",
+      "text": "qtcOpenEffect=u.useEffect(()=>{const openSaved=async(id,cwd,noProject)=>{Ia();if(noProject){qtcPendingRow=id;Yy(\"standalone:active\",true);try{await Cd(id,void 0,{kind:\"standalone\"})}finally{Mi(n=>n+1)}return}Xs.invalidateWorkspace(cwd);await Cd(id,cwd,{kind:\"workspace\",cwd});Xs.invalidateWorkspace(cwd)};window.__qtcOpenSaved=openSaved;return ()=>{if(window.__qtcOpenSaved===openSaved)delete window.__qtcOpenSaved}}),"
+    },
+    {
+      "offset": 8876584,
+      "count": 43,
+      "feature": "always",
+      "text": "function WMe(e){return e?`${e} Web chat`:\"Qwen Veil\"}"
+    },
+    {
+      "offset": 8889418,
+      "count": 0,
+      "feature": "core",
+      "text": "\n\nconst VEIL_REACT=u,VEIL_DOM=Jd,VEIL_ROOT=zJ,VEIL_JSX=i,VEIL_MD=BRn,VEIL_GFM=g8e;\n/*VEIL_CLIENT*/\n"
+    }
+  ]
+}

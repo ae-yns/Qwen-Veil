@@ -1,0 +1,23 @@
+{
+  "path": "lib/web-shell/index.html",
+  "edits": [
+    {
+      "offset": 819,
+      "count": 13,
+      "feature": "always",
+      "text": "Veil"
+    },
+    {
+      "offset": 2001,
+      "count": 4,
+      "feature": "always",
+      "text": "Veil"
+    },
+    {
+      "offset": 11598,
+      "count": 0,
+      "feature": "always",
+      "text": "?veil=1"
+    }
+  ]
+}
