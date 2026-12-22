@@ -34,6 +34,8 @@ OFFICIAL_INSTALLER_URL = (
 )
 OFFICIAL_INSTALLER_SHA256 = '3ca287dbaa0fc6a442f859e228bffc2dd07d0721d7c98bd9e3ba209521ba6b28'
 OFFICIAL_INSTALLER_SIZE = 51275351
+OFFICIAL_DESKTOP_EXE_SHA256 = '2f53b2a8010f9aa9d8a5c06e6521274a4d915b90b79389f4dd22a21213a71ff2'
+UI_BROWSER_CHOICES = ('webview2', 'auto', 'brave', 'edge')
 
 MARK = '.veil-install.json'
 LOCAL = sorted(f.parent.name for f in (SRC / 'skills').glob('local-*/SKILL.md'))
@@ -106,6 +108,47 @@ def find_edge() -> Path | None:
     for cand in cands:
         if cand.is_file():
             return cand
+    return None
+
+
+def find_webview2() -> bool:
+    """Return True if Microsoft Edge WebView2 Runtime is installed on Windows."""
+    for base_env in ('ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA'):
+        root = Path(os.environ.get(base_env, '')) / 'Microsoft/EdgeWebView/Application'
+        if root.is_dir() and any(root.glob('*/msedgewebview2.exe')):
+            return True
+    try:
+        import winreg
+        subkey = r'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+        for hive, key in (
+            (winreg.HKEY_LOCAL_MACHINE, subkey),
+            (winreg.HKEY_CURRENT_USER, r'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'),
+        ):
+            try:
+                with winreg.OpenKey(hive, key) as k:
+                    pv, _ = winreg.QueryValueEx(k, 'pv')
+                    if pv and str(pv) != '0.0.0.0':
+                        return True
+            except OSError:
+                pass
+    except Exception:
+        pass
+    return False
+
+
+def find_desktop_exe(runtime: Path) -> Path | None:
+    """Locate the verified stock 0.30.9 qwen-code-desktop.exe adjacent to runtime\\qwen-code."""
+    cands = [
+        runtime.parent.parent / 'qwen-code-desktop.exe',
+        runtime.parent / 'qwen-code-desktop.exe',
+    ]
+    for cand in cands:
+        if cand.is_file():
+            try:
+                if sha256_file(cand) == OFFICIAL_DESKTOP_EXE_SHA256:
+                    return cand
+            except OSError:
+                pass
     return None
 
 
@@ -326,7 +369,7 @@ def download_official_installer(
 
 
 def extract_installer_runtime(installer: Path, extract_root: Path) -> Path:
-    """Safely extract only runtime\\qwen-code\\* from an NSIS installer without running it."""
+    """Safely extract qwen-code-desktop.exe and runtime\\qwen-code\\* from an NSIS installer without running it."""
     if not installer.is_file():
         raise FileNotFoundError(f'Installer not found: {installer}')
     seven_zip = find_7zip()
@@ -336,13 +379,14 @@ def extract_installer_runtime(installer: Path, extract_root: Path) -> Path:
             'Install it via: winget install 7zip.7zip'
         )
     extract_root.mkdir(parents=True, exist_ok=True)
-    print(f'Extracting runtime\\qwen-code\\* from {installer.name} (installer is NOT executed)...', flush=True)
+    print(f'Extracting qwen-code-desktop.exe and runtime\\qwen-code\\* from {installer.name} (installer is NOT executed)...', flush=True)
     run(
         str(seven_zip),
         'x',
         '-y',
         f'-o{extract_root}',
         str(installer),
+        'qwen-code-desktop.exe',
         r'runtime\qwen-code\*',
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
@@ -354,10 +398,13 @@ def extract_installer_runtime(installer: Path, extract_root: Path) -> Path:
 
 
 def create_desktop_shortcut(dst: Path, name: str = 'Qwen Veil') -> Path | None:
-    """Create a Desktop .lnk shortcut pointing to Start Qwen Veil.cmd."""
+    """Create a Desktop .lnk shortcut pointing to Start Qwen Veil.cmd (with native icon & hidden launch in WebView2 mode)."""
     target = dst / 'Start Qwen Veil.cmd'
     if not target.is_file():
         return None
+    ui_cfg = _read_existing_ui_cfg(dst) or {}
+    native_exe = dst / 'App/qwen-code-desktop.exe'
+    use_native = ui_cfg.get('browser') == 'webview2' and native_exe.is_file()
     ps = (
         "$desk = [Environment]::GetFolderPath('Desktop'); "
         "$lnk = Join-Path $desk ($env:VEIL_LNK_NAME + '.lnk'); "
@@ -366,6 +413,7 @@ def create_desktop_shortcut(dst: Path, name: str = 'Qwen Veil') -> Path | None:
         "$s.TargetPath = $env:VEIL_LNK_TARGET; "
         "$s.WorkingDirectory = $env:VEIL_LNK_WORKDIR; "
         "$s.Description = 'Launch Qwen Veil (isolated local Qwen Code)'; "
+        "if ($env:VEIL_LNK_ICON) { $s.IconLocation = $env:VEIL_LNK_ICON; $s.WindowStyle = 7 }; "
         "$s.Save(); "
         "Write-Output $lnk"
     )
@@ -373,6 +421,7 @@ def create_desktop_shortcut(dst: Path, name: str = 'Qwen Veil') -> Path | None:
     env['VEIL_LNK_NAME'] = name
     env['VEIL_LNK_TARGET'] = str(target)
     env['VEIL_LNK_WORKDIR'] = str(dst)
+    env['VEIL_LNK_ICON'] = f'{native_exe},0' if use_native else ''
     try:
         res = subprocess.run(
             ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps],
@@ -686,8 +735,10 @@ def _verify_staged(
     if marker != dict(veil=1, root=str(final_dst)):
         raise ValueError('Staging marker mismatch')
     ui_cfg = json.loads((stage / 'ui.json').read_text('utf8'))
-    if ui_cfg.get('browser') not in ('auto', 'brave', 'edge') or not isinstance(ui_cfg.get('offlineLock'), bool):
+    if ui_cfg.get('browser') not in UI_BROWSER_CHOICES or not isinstance(ui_cfg.get('offlineLock'), bool):
         raise ValueError('Invalid ui.json in staging')
+    if ui_cfg.get('browser') == 'webview2' and not (stage / 'App/qwen-code-desktop.exe').is_file():
+        raise ValueError('WebView2 native UI selected but App/qwen-code-desktop.exe missing in staging')
     eng_cfg = json.loads((stage / 'engine.json').read_text('utf8'))
     if eng_cfg.get('upstream') != expected_upstream or not eng_cfg.get('engine') or not isinstance(eng_cfg.get('autoSyncModels'), bool):
         raise ValueError('Invalid engine.json in staging')
@@ -781,7 +832,7 @@ def _read_existing_ui_cfg(dst: Path) -> dict | None:
         return None
     try:
         data = json.loads(cfg.read_text('utf8'))
-        if data.get('browser') in ('auto', 'brave', 'edge') and isinstance(data.get('offlineLock'), bool):
+        if data.get('browser') in UI_BROWSER_CHOICES and isinstance(data.get('offlineLock'), bool):
             return data
     except Exception:
         pass
@@ -790,7 +841,7 @@ def _read_existing_ui_cfg(dst: Path) -> dict | None:
 
 def _carry_forward_user_data(backup: Path, dst: Path) -> None:
     """Copy user private directories and preferences forward after a verified atomic swap."""
-    for rel in ('Conversations', 'Workspace', 'Window', 'Window-UI'):
+    for rel in ('Conversations', 'Workspace', 'Window', 'Window-UI', 'Window-WV2'):
         src_dir = backup / rel
         if src_dir.is_dir():
             dst_dir = dst / rel
@@ -868,7 +919,11 @@ def build(
         existing_eng = _read_existing_engine_cfg(dst)
         existing_key = _read_existing_api_key(dst)
 
-    final_ui_browser = ui_browser if ui_browser is not None else (existing_ui['browser'] if existing_ui else 'auto')
+    desktop_exe_src = find_desktop_exe(runtime)
+    final_ui_browser = ui_browser if ui_browser is not None else (existing_ui['browser'] if existing_ui else 'webview2')
+    if final_ui_browser == 'webview2' and not desktop_exe_src:
+        print('Note: stock qwen-code-desktop.exe not found next to runtime; falling back to Browser App (Auto).', flush=True)
+        final_ui_browser = 'auto'
     final_offline_lock = offline_ui_lock if offline_ui_lock is not None else (existing_ui['offlineLock'] if existing_ui else True)
 
     if engine:
@@ -954,6 +1009,8 @@ def build(
             if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
                 raise ValueError('Not a clean release file: ' + key)
         (app / 'checksums.json').write_bytes(raw)
+        if desktop_exe_src:
+            copy(desktop_exe_src, stage / 'App/qwen-code-desktop.exe')
 
         print('Applying Qwen Veil patches and verifying JavaScript syntax...', flush=True)
         _patch_runtime_files(app, files, final_py, final_review, temp, browser, strict, alerts, node)
@@ -1067,7 +1124,7 @@ def build(
             _rewrite_pyvenv_cfg(stage, dst)
 
         (stage / 'Start Qwen Veil.cmd').write_bytes(
-            b'@echo off\r\n"%~dp0Profile\\Qwen4-Local\\venv\\Scripts\\python.exe" -B "%~dp0Veil.py"\r\nif errorlevel 1 pause\r\n'
+            b'@echo off\r\n"%~dp0Profile\\Qwen4-Local\\venv\\Scripts\\python.exe" -B "%~dp0Veil.py" %*\r\nif errorlevel 1 pause\r\n'
         )
 
         # Full validation BEFORE touching dst!
@@ -1227,7 +1284,7 @@ def main() -> None:
     p.add_argument('--no-auto-sync-models', action='store_true', help='Disable automatic /v1/models sync on launch and in Temporary Chat')
     p.add_argument('--update', action='store_true', help='Safely update an existing Veil installation via disposable staging + atomic swap')
     p.add_argument('--no-keep-backup', action='store_true', help='Remove the timestamped backup after successful --update and data carry-forward')
-    p.add_argument('--ui-browser', choices=['auto', 'brave', 'edge'], help='UI host browser (default: auto = Brave if installed, else Edge)')
+    p.add_argument('--ui-browser', choices=list(UI_BROWSER_CHOICES), help='UI window host (default: webview2 = native desktop window; fallback auto/brave/edge)')
     p.add_argument('--no-offline-ui-lock', action='store_true', help='Disable the default non-loopback network/DNS block on the UI window')
     p.add_argument('--shortcut', action='store_true', help='Create a Desktop shortcut (Qwen Veil.lnk)')
     p.add_argument('--no-shortcut', action='store_true', help='Skip creating a Desktop shortcut')
@@ -1258,9 +1315,9 @@ def main() -> None:
     auto_sync_models: bool | None = False if a.no_auto_sync_models else None
     create_sc = bool(a.shortcut)
     if interactive and ui_browser is None:
-        brave_tag = 'Brave detected' if find_brave() else 'Brave not installed -> Edge'
-        pick = input(f'UI window browser [1=Auto ({brave_tag}), 2=Brave, 3=Edge] (Enter=1): ').strip()
-        ui_browser = {'2': 'brave', '3': 'edge'}.get(pick, 'auto')
+        wv_tag = 'WebView2 detected' if find_webview2() else 'WebView2 check skipped'
+        pick = input(f'UI window [1=Native WebView2 ({wv_tag}), 2=Auto Browser (Brave/Edge), 3=Brave, 4=Edge] (Enter=1): ').strip()
+        ui_browser = {'2': 'auto', '3': 'brave', '4': 'edge'}.get(pick, 'webview2')
     if interactive and offline_ui_lock is None:
         lock_ans = input('Keep UI window strictly offline / loopback-only? [Y/n] (Enter=Y): ').strip().lower()
         offline_ui_lock = lock_ans != 'n'

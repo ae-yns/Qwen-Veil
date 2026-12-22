@@ -17,7 +17,7 @@ Veil installs into its own isolated working copy (`%LOCALAPPDATA%\Qwen Veil` by 
 - **12 Tuned Skills (`skills/`):** 11 offline local workflows for documents, OCR, LaTeX, data, math, charts, and ML, plus 1 isolated web-browsing skill (`agent-browser`).
 - **Isolated Brave Browser (`browser`):** Dedicated `BraveProfile` separate from your daily browser, per-action permission controls (`Ask to download`, `Auto-save OFF`), and a code-level `VEIL_BROWSER_AGENT=1` guard preventing the model from changing browser permissions or launching raw CDP.
 - **Native Permission & Completion Alerts (`alerts`):** Windows notification helper and generated chime tone with live `[A]` toggle and `[T]` preview, using `windowsHide` hook patching (`patches/chunk-2YUZS2JD.js.json`) so `0.30.9` hooks never flash CMD/Terminal windows (including on Python 3.13.0 venvs).
-- **Offline-Locked UI & Atomic Staging Installer:** Launches the chat UI in a loopback-only Brave window (`Window-UI\`, fallback to offline-locked Edge) with sync, telemetry, crash reporting, and non-loopback DNS/HTTP blocked by default.
+- **Native WebView2 Desktop Window & Offline Lock (default):** Launches the isolated `qwen-code-desktop.exe` (SHA-256 verified from the official `0.30.9` release, never running the installer) inside its own `Window-WV2\` WebView2 profile with no lingering console window, auto-closing `strict_proxy.py` when the window exits, and blocking non-loopback UI traffic by default (`--proxy-server=http://127.0.0.1:1`, `--disable-quic`). Brave/Edge `--app` mode remains selectable in Setup and as an automatic fallback.
 
 ## Included skills (12)
 
@@ -44,7 +44,7 @@ For full component details and maintenance notes, see [INTEGRATION.md](INTEGRATI
 
 - **OS:** Windows x64 (regular user account, no admin rights needed)
 - **Python:** Python `3.11+` (`3.13` recommended) with `Tk` and `venv`
-- **Browser:** **Brave** (required for Isolated Brave / `agent-browser` and preferred for the offline-locked UI window; the Setup wizard checks for Brave upfront and offers a 1-click `winget install Brave.Brave` button; non-browser presets fall back to offline-locked Microsoft Edge if Brave is absent)
+- **UI Window:** **Microsoft Edge WebView2 Runtime** (pre-installed on Windows 11 and most Windows 10 PCs) for the default Native Desktop window. **Brave** is required only if you enable Isolated Brave (`agent-browser`) or choose the Brave Browser App UI mode (the Setup wizard checks both upfront and offers 1-click `winget install Brave.Brave`).
 - **7-Zip (`7z.exe`):** Required only when extracting `Qwen-Code-Desktop_0.30.9_x64-setup.exe` safely without running it (Setup wizard checks and offers 1-click `winget install 7zip.7zip`)
 - **Model server:** Any OpenAI-compatible local server (**Basalt**, **Basalt-Ada**, **Strata**, **LM Studio**, **llama.cpp**, **Ollama**, **vLLM**, or custom URL; vision-capable model recommended)
 
@@ -60,7 +60,8 @@ No model weights or upstream Qwen binaries are bundled in this repository. Durin
    - Check which features and local skills to include (or pick a quick preset: **Full Veil**, **Temporary Chat**, **All Skills**, **Local Only**). **Strict Tools Proxy (`strict`)** is independent and works even if you skip Isolated Brave / `agent-browser`.
    - Click **Install Qwen Veil** (or **Update Qwen Veil** if already installed).
 3. Start your local model server, then launch **Qwen Veil** from your Desktop shortcut (or `%LOCALAPPDATA%\Qwen Veil\Start Qwen Veil.cmd`).
-   - Keep the console window open: **`O`** reopens the UI window, **`M`** manages/syncs configured models, **`S`** toggles strict `anyOf` tool mode (when `strict` is installed), **`T`** previews alerts / **`A`** toggles alerts (when `alerts` is installed), and **`Q`** stops Veil cleanly.
+   - In the default **Native Desktop (WebView2)** mode, Qwen Veil opens directly as a native desktop app with no console window to keep open, and automatically closes `strict_proxy.py` when you exit the window. Run `Start Qwen Veil.cmd --models` anytime to manage models from the terminal, or `Start Qwen Veil.cmd --console` for the interactive console.
+   - In **Browser App (Brave / Edge)** mode, keep the console window open: **`O`** reopens the UI window, **`M`** manages/syncs configured models, **`S`** toggles strict `anyOf` tool mode (when `strict` is installed), **`T`** previews alerts / **`A`** toggles alerts (when `alerts` is installed), and **`Q`** (or closing the window) stops Veil and its background daemons cleanly.
 
 <p align="center">
   <img src="docs/screenshots/setup-wizard.png" alt="Qwen Veil Setup Wizard" width="760">
@@ -91,16 +92,16 @@ No model weights or upstream Qwen binaries are bundled in this repository. Durin
 Useful CLI flags:
 - `--engine {basalt,basalt-ada,strata,lmstudio,llama-cpp,ollama,vllm,custom}` and `--upstream <url>`: choose any OpenAI-compatible endpoint (`--api-key <key>` defaults to `"local"`).
 - `--model <id>` and `--models <id1,id2>`: set your default model and include additional models in the model switcher (`--no-auto-sync-models` disables automatic `/v1/models` syncing on startup and in Temporary Chat).
-- `--download-runtime`: downloads official `Qwen-Code-Desktop_0.30.9_x64-setup.exe` from `QwenLM/qwen-code` GitHub Releases, verifies SHA-256, and extracts `runtime\qwen-code\*` via 7-Zip without running the `.exe`.
+- `--download-runtime`: downloads official `Qwen-Code-Desktop_0.30.9_x64-setup.exe` from `QwenLM/qwen-code` GitHub Releases, verifies SHA-256, and extracts `qwen-code-desktop.exe` and `runtime\qwen-code\*` via 7-Zip without running the `.exe`.
 - `--runtime <dir-or-exe>`: use a clean runtime folder or local NSIS `.exe` directly.
-- `--ui-browser {auto,brave,edge}` and `--no-offline-ui-lock`: configure the isolated UI window (stored in `ui.json`).
+- `--ui-browser {webview2,auto,brave,edge}` and `--no-offline-ui-lock`: configure the isolated UI window (default `webview2` native desktop; stored in `ui.json`).
 - `--shortcut` / `--no-shortcut`: control Desktop shortcut (`Qwen Veil.lnk`) creation.
 
-**Disposable staging & atomic updates:** Every install and `--update` stages, verifies all 4,231 SHA-256 hashes, applies patches, syntax-checks JS/Python, and validates feature invariants inside a temporary folder on the same volume first. If any check fails, staging is discarded and your existing install is untouched. On `--update`, your previous folder moves to a timestamped `.backup-*` directory while carrying forward `Conversations`, `Workspace`, `Window`/`Window-UI`, `ui.json`, `engine.json`, `STRICT_TOOLS`, `Notifications.enabled`, and your configured models.
+**Disposable staging & atomic updates:** Every install and `--update` stages, verifies all 4,231 SHA-256 hashes, applies patches, syntax-checks JS/Python, and validates feature invariants inside a temporary folder on the same volume first. If any check fails, staging is discarded and your existing install is untouched. On `--update`, any lingering background processes inside the target Veil folder are stopped automatically, and your previous folder moves to a timestamped `.backup-*` directory while carrying forward `Conversations`, `Workspace`, `Window-WV2`/`Window`/`Window-UI`, `ui.json`, `engine.json`, `STRICT_TOOLS`, `Notifications.enabled`, and your configured models.
 
 ### Optional Windows Firewall helper (opt-in, Admin)
 
-Standalone `Veil.py` runs without admin rights and locks its Brave/Edge UI window to loopback by default. If you also run native `qwen-code-desktop.exe` (WebView2) and want OS-level outbound blocking strictly on that executable (never touching `msedgewebview2.exe`, other apps, or Brave `agent-browser`), run **`optional\Block-Qwen-Desktop-Firewall.cmd`** (`add`, `remove`, or `status`). Run **`optional\Rewind-Qwen-Desktop-Firewall.cmd`** to remove the rule anytime.
+Veil runs without admin rights and sets `QWEN_DESKTOP_DISABLE_UPDATES=1`, `QWEN_TELEMETRY_ENABLED=false`, and an offline WebView2/Browser proxy lock by default. If you also want an OS-level outbound firewall block strictly on `qwen-code-desktop.exe` (never touching `msedgewebview2.exe`, other apps, or Brave `agent-browser`), run **`optional\Block-Qwen-Desktop-Firewall.cmd`** (`add`, `remove`, or `status`). Run **`optional\Rewind-Qwen-Desktop-Firewall.cmd`** to remove the rule anytime.
 
 ## Strict tool mode (`anyOf`, default ON)
 

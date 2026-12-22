@@ -82,6 +82,7 @@ class VeilSetupApp:
         self.busy = False
         self.brave_path: Path | None = None
         self.edge_path: Path | None = None
+        self.webview2_ok: bool = False
         self.seven_zip_path: Path | None = None
         self.winget_path: Path | None = None
         self.detected_engines: list[dict] = []
@@ -185,7 +186,7 @@ class VeilSetupApp:
         for k in setup_veil.CHOICES:
             self.feat_vars[k] = tk.BooleanVar(value=True)
 
-        self.ui_browser_var = tk.StringVar(value='Auto (Brave preferred)')
+        self.ui_browser_var = tk.StringVar(value='Native Desktop (WebView2 — default)')
         self.offline_lock_var = tk.BooleanVar(value=True)
         self.shortcut_var = tk.BooleanVar(value=True)
         self.keep_backup_var = tk.BooleanVar(value=True)
@@ -289,7 +290,9 @@ class VeilSetupApp:
         pf_row = tk.Frame(c1, bg=CARD)
         pf_row.pack(fill='x')
         self.py_lbl = tk.Label(pf_row, text='', bg=CARD, fg=OK, font=('Segoe UI', 9, 'bold'))
-        self.py_lbl.pack(side='left', padx=(0, 14))
+        self.py_lbl.pack(side='left', padx=(0, 12))
+        self.wv_lbl = tk.Label(pf_row, text='', bg=CARD, fg=MUTED, font=('Segoe UI', 9, 'bold'))
+        self.wv_lbl.pack(side='left', padx=(0, 12))
         self.brave_lbl = tk.Label(pf_row, text='', bg=CARD, fg=MUTED, font=('Segoe UI', 9, 'bold'))
         self.brave_lbl.pack(side='left', padx=(0, 8))
         self.btn_install_brave = self._mk_btn(pf_row, 'Install Brave', self._install_brave, small=True)
@@ -505,14 +508,19 @@ class VeilSetupApp:
 
         opt_row = tk.Frame(c5, bg=CARD)
         opt_row.pack(fill='x', pady=(2, 4))
-        tk.Label(opt_row, text='UI Window Browser:', bg=CARD, fg=FG, font=('Segoe UI', 9)).pack(side='left', padx=(0, 8))
+        tk.Label(opt_row, text='UI Window:', bg=CARD, fg=FG, font=('Segoe UI', 9)).pack(side='left', padx=(0, 8))
         self.ui_combo = ttk.Combobox(
             opt_row,
             textvariable=self.ui_browser_var,
-            values=['Auto (Brave preferred)', 'Brave', 'Edge'],
+            values=[
+                'Native Desktop (WebView2 — default)',
+                'Browser App (Auto: Brave / Edge)',
+                'Browser App (Brave)',
+                'Browser App (Edge)',
+            ],
             state='readonly',
             style='Dark.TCombobox',
-            width=24,
+            width=34,
         )
         self.ui_combo.pack(side='left')
         self.ui_combo.bind('<<ComboboxSelected>>', lambda _e: self._update_brave_warning())
@@ -704,8 +712,14 @@ class VeilSetupApp:
 
         self.brave_path = setup_veil.find_brave()
         self.edge_path = setup_veil.find_edge()
+        self.webview2_ok = setup_veil.find_webview2()
         self.seven_zip_path = setup_veil.find_7zip()
         self.winget_path = setup_veil.find_winget()
+
+        if self.webview2_ok:
+            self.wv_lbl.configure(text='WebView2: Found', fg=OK)
+        else:
+            self.wv_lbl.configure(text='WebView2: Missing', fg=WARN)
 
         if self.brave_path:
             self.brave_lbl.configure(text='Brave: Found', fg=OK)
@@ -729,11 +743,17 @@ class VeilSetupApp:
         self._update_runtime_hint()
 
     def _update_brave_warning(self) -> None:
-        needs_brave = self.feat_vars['browser'].get() or self.ui_browser_var.get() == 'Brave'
+        ui_mode = self._selected_ui_browser()
+        needs_brave = self.feat_vars['browser'].get() or ui_mode == 'brave'
         if needs_brave and not self.brave_path:
             self.brave_warn.configure(
-                text='Brave Browser is required for Isolated Brave (agent-browser) / Brave UI. '
-                'Click "Install Brave" above (or uncheck Isolated Brave and use Edge / Auto).'
+                text='Brave Browser is required for Isolated Brave (agent-browser) / Brave Browser App UI. '
+                'Click "Install Brave" above (or uncheck Isolated Brave and use Native Desktop WebView2 / Edge).'
+            )
+            self.brave_warn.pack(fill='x', pady=(6, 0))
+        elif ui_mode == 'webview2' and not self.webview2_ok:
+            self.brave_warn.configure(
+                text='Microsoft Edge WebView2 Runtime was not detected. Choose Browser App (Auto / Brave / Edge) in section 5 or install WebView2.'
             )
             self.brave_warn.pack(fill='x', pady=(6, 0))
         else:
@@ -946,9 +966,11 @@ class VeilSetupApp:
 
     def _selected_ui_browser(self) -> str:
         val = self.ui_browser_var.get()
-        if val == 'Brave':
+        if 'WebView2' in val:
+            return 'webview2'
+        if val.endswith('(Brave)') or val == 'Brave':
             return 'brave'
-        if val == 'Edge':
+        if val.endswith('(Edge)') or val == 'Edge':
             return 'edge'
         return 'auto'
 
@@ -1155,6 +1177,20 @@ class VeilSetupApp:
         if not launcher.is_file():
             messagebox.showerror('Not Found', f'Launcher not found: {launcher}')
             return
+        ui_cfg = setup_veil._read_existing_ui_cfg(dst) or {}
+        if ui_cfg.get('browser') == 'webview2' and (dst / 'App/qwen-code-desktop.exe').is_file():
+            py_exe = dst / 'Profile/Qwen4-Local/venv/Scripts/python.exe'
+            veil_py = dst / 'Veil.py'
+            if py_exe.is_file() and veil_py.is_file():
+                subprocess.Popen(
+                    [str(py_exe), '-B', str(veil_py), '--supervise-native'],
+                    cwd=str(dst),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW | getattr(subprocess, 'DETACHED_PROCESS', 0),
+                )
+                return
         subprocess.Popen(['cmd', '/c', 'start', '""', str(launcher)], cwd=str(dst))
 
     def _poll_queue(self) -> None:

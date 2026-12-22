@@ -45,8 +45,10 @@ for arg in sys.argv[1:]:
     ui_path=dst/'ui.json'
     if ui_path.is_file():
         ui_cfg=json.loads(ui_path.read_text('utf8'))
-        assert ui_cfg.get('browser') in ('auto','brave','edge')
+        assert ui_cfg.get('browser') in ('webview2','auto','brave','edge')
         assert isinstance(ui_cfg.get('offlineLock'),bool)
+        if ui_cfg.get('browser')=='webview2':
+            assert (dst/'App/qwen-code-desktop.exe').is_file()
     eng_path=dst/'engine.json'
     if eng_path.is_file():
         eng_cfg=json.loads(eng_path.read_text('utf8'))

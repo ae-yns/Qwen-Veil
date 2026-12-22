@@ -7,8 +7,9 @@ features=json.loads((v/'features.json').read_text('utf8'))
 ui_path=v/'ui.json'
 try:ui_cfg=json.loads(ui_path.read_text('utf8')) if ui_path.is_file() else {}
 except (OSError,ValueError):ui_cfg={}
-ui_pref=str(ui_cfg.get('browser','auto')).lower()
+ui_pref=str(ui_cfg.get('browser','webview2')).lower()
 offline_lock=bool(ui_cfg.get('offlineLock',True))
+desktop_exe=v/'App/qwen-code-desktop.exe'
 engine_path=v/'engine.json'
 try:engine_cfg=json.loads(engine_path.read_text('utf8')) if engine_path.is_file() else {}
 except (OSError,ValueError):engine_cfg={}
@@ -78,13 +79,66 @@ def _track_child(proc):
   k32.AssignProcessToJobObject.argtypes=[wintypes.HANDLE,wintypes.HANDLE]
   k32.AssignProcessToJobObject(job,int(proc._handle))
  except Exception:pass
-def start():
- with socket.socket() as sock:sock.bind(('127.0.0.1',port))
+def _build_base_env():
  env={k:v for k,v in os.environ.items() if not k.upper().startswith(('QWEN_','OPENAI_','ANTHROPIC_','GEMINI_','NODE_OPTIONS'))}
- env.update(VEIL_WINDOWS_HOME=str(Path.home()),USERPROFILE=str(profile),HOME=str(profile),APPDATA=str(profile/'AppData/Roaming'),LOCALAPPDATA=str(profile/'AppData/Local'),TEMP=str(profile/'AppData/Local/Temp'),TMP=str(profile/'AppData/Local/Temp'),QWEN_CODE_SYSTEM_SETTINGS_PATH=str(r/'Basalt-Ada/settings.json'),QWEN_CODE_SYSTEM_DEFAULTS_PATH=str(r/'Basalt-Ada/defaults.json'),QWEN_LOCAL_API_KEY=api_key,OPENAI_API_KEY=api_key,VEIL_UPSTREAM=upstream,QWEN_SERVER_TOKEN=token,QWEN_USAGE_STATISTICS_ENABLED='false',QWEN_TELEMETRY_ENABLED='false',BASALT_DESKTOP_DUAL_REVIEW='1',QWEN_DESKTOP_DISABLE_UPDATES='1',DO_NOT_TRACK='1',DISABLE_TELEMETRY='1',NO_PROXY=_no_proxy,no_proxy=_no_proxy)
+ env.update(VEIL_WINDOWS_HOME=str(Path.home()),USERPROFILE=str(profile),HOME=str(profile),APPDATA=str(profile/'AppData/Roaming'),LOCALAPPDATA=str(profile/'AppData/Local'),TEMP=str(profile/'AppData/Local/Temp'),TMP=str(profile/'AppData/Local/Temp'),QWEN_CODE_SYSTEM_SETTINGS_PATH=str(r/'Basalt-Ada/settings.json'),QWEN_CODE_SYSTEM_DEFAULTS_PATH=str(r/'Basalt-Ada/defaults.json'),QWEN_LOCAL_API_KEY=api_key,OPENAI_API_KEY=api_key,VEIL_UPSTREAM=upstream,QWEN_USAGE_STATISTICS_ENABLED='false',QWEN_TELEMETRY_ENABLED='false',BASALT_DESKTOP_DUAL_REVIEW='1',QWEN_DESKTOP_DISABLE_UPDATES='1',DO_NOT_TRACK='1',DISABLE_TELEMETRY='1',NO_PROXY=_no_proxy,no_proxy=_no_proxy)
  env.update(VEIL_BROWSER=str(int('browser' in features)),VEIL_TEMP=str(int('temp' in features)),VEIL_STRICT=str(int(strict_script.is_file())))
  if 'alerts' not in features:env.pop('BASALT_DESKTOP_DUAL_REVIEW',None)
  env['PATH']=str(r/'DocumentTools/qwen-bin')+';'+env.get('PATH','')
+ return env
+def _webview2_flags():
+ flags=[
+  '--disable-background-mode',
+  '--disable-sync',
+  '--disable-features=msImplicitSignin,MediaRouter,OptimizationHints,Translate',
+ ]
+ if offline_lock:
+  flags+=[
+   '--disable-background-networking',
+   '--disable-component-update',
+   '--disable-domain-reliability',
+   '--disable-client-side-phishing-detection',
+   '--disable-breakpad',
+   '--disable-crash-reporter',
+   '--disable-quic',
+   '--no-pings',
+   '--proxy-server=http://127.0.0.1:1',
+   '--proxy-bypass-list=127.0.0.1;localhost;*.localhost',
+  ]
+ return ' '.join(flags)
+def _launch_native_desktop():
+ env=_build_base_env()
+ wv_dir=v/'Window-WV2'
+ wv_dir.mkdir(parents=True,exist_ok=True)
+ env.update(
+  QWEN_DESKTOP_RUNTIME_DIR=str(runtime),
+  QWEN_DESKTOP_WORKSPACE=str(v/'Workspace'),
+  QWEN_DEFAULT_WORKSPACE_DIR=str(v/'Workspace'),
+  WEBVIEW2_USER_DATA_FOLDER=str(wv_dir),
+  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=_webview2_flags(),
+ )
+ proc=sp.Popen([str(desktop_exe)],cwd=str(v/'Workspace'),env=env,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+ _track_child(proc)
+ return proc
+def _supervise_native():
+ if auto_sync_models:
+  _sync_models_from_upstream(quiet=True)
+ sproc=start_strict_proxy(reuse_existing=True)
+ dproc=None
+ try:
+  dproc=_launch_native_desktop()
+  dproc.wait()
+ finally:
+  if dproc and dproc.poll()==None:
+   try:dproc.terminate();dproc.wait(timeout=5)
+   except Exception:pass
+  if sproc and sproc.poll()==None:
+   try:sproc.terminate();sproc.wait(timeout=5)
+   except Exception:pass
+def start():
+ with socket.socket() as sock:sock.bind(('127.0.0.1',port))
+ env=_build_base_env()
+ env['QWEN_SERVER_TOKEN']=token
  proc=sp.Popen([runtime/'node/node.exe',runtime/'lib/cli-entry.js','serve','--hostname','127.0.0.1','--port',str(port),'--web','--require-auth','--no-token-qr','--workspace',v/'Workspace','--conversations-dir',v/'Conversations'],cwd=v/'Workspace',env=env,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.PIPE,creationflags=sp.CREATE_NO_WINDOW)
  _track_child(proc)
  errors=[]
@@ -188,8 +242,13 @@ def show():
  ui_dir=v/('Window-UI' if kind=='brave' else 'Window')
  _seed_offline_ui_profile(ui_dir,kind)
  sp.Popen([str(exe),*_ui_flags(kind,ui_dir)],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
-def start_strict_proxy():
+def start_strict_proxy(reuse_existing=False):
  if not strict_script.is_file():return None
+ if reuse_existing:
+  try:
+   opener.open(f'http://127.0.0.1:{strict_port}/__strict/status',timeout=0.5).close()
+   return None
+  except OSError:pass
  proc=sp.Popen([py,'-B',str(strict_script),'--host','127.0.0.1','--port',str(strict_port),'--upstream',upstream,'--flag-file',str(strict_flag)],stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW)
  _track_child(proc)
  for _ in range(40):
@@ -324,6 +383,17 @@ def _upstream_online():
  ok,_=_fetch_upstream_models(timeout=2)
  return ok
 def main():
+ if '--models' in sys.argv:
+  _manage_models()
+  return
+ if '--supervise-native' in sys.argv:
+  _supervise_native()
+  return
+ use_native=(ui_pref=='webview2' and desktop_exe.is_file() and '--check' not in sys.argv and '--console' not in sys.argv)
+ if use_native:
+  print(f'Launching Qwen Veil (Native WebView2, engine: {engine_name} @ {upstream})...',flush=True)
+  sp.Popen([py,'-B',str(Path(__file__).resolve()),'--supervise-native'],cwd=str(v),stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW|getattr(sp,'DETACHED_PROCESS',0))
+  return
  print(f'Starting Qwen Veil (engine: {engine_name} @ {upstream})...',flush=True)
  server_online=None
  if auto_sync_models:

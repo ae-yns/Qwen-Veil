@@ -1,15 +1,22 @@
 @echo off
 setlocal EnableExtensions
 
-rem Optional opt-in Windows Firewall helper for native Qwen Code Desktop.
-rem Strictly targets %LOCALAPPDATA%\Qwen Code Desktop\qwen-code-desktop.exe ONLY.
+rem Optional opt-in Windows Firewall helper for native Qwen Code Desktop (WebView2).
+rem Strictly targets Qwen Veil's App\qwen-code-desktop.exe (or stock Qwen Code Desktop\qwen-code-desktop.exe).
 rem Never modifies msedgewebview2.exe, other apps, or Brave agent-browser.
-rem Not needed for standalone Veil.py (which uses offline-locked Brave/Edge directly).
 
 set "ACTION=%~1"
+set "TARGET_EXE=%~2"
+if "%TARGET_EXE%"=="" (
+    if exist "%LOCALAPPDATA%\Qwen Veil\App\qwen-code-desktop.exe" (
+        set "TARGET_EXE=%LOCALAPPDATA%\Qwen Veil\App\qwen-code-desktop.exe"
+    ) else (
+        set "TARGET_EXE=%LOCALAPPDATA%\Qwen Code Desktop\qwen-code-desktop.exe"
+    )
+)
 if "%ACTION%"=="" (
     echo Optional Windows Firewall rule for Qwen Code Desktop
-    echo   Target: %LOCALAPPDATA%\Qwen Code Desktop\qwen-code-desktop.exe
+    echo   Target: %TARGET_EXE%
     echo   ^(Never touches msedgewebview2.exe, other apps, or Brave.^)
     echo.
     echo   1  Add outbound block rule ^(requires Admin/UAC^)
@@ -27,7 +34,6 @@ if /i "%ACTION%"=="--remove" set "ACTION=remove"
 if /i "%ACTION%"=="--status" set "ACTION=status"
 
 set "RULE_NAME=Block Qwen Code Desktop Outbound"
-set "TARGET_EXE=%LOCALAPPDATA%\Qwen Code Desktop\qwen-code-desktop.exe"
 
 if /i "%ACTION%"=="status" (
     powershell -NoProfile -Command "$r = Get-NetFirewallRule -DisplayName '%RULE_NAME%' -ErrorAction SilentlyContinue; if ($r) { $r | Select-Object DisplayName,Enabled,Direction,Action,Profile | Format-Table -AutoSize; $r | Get-NetFirewallApplicationFilter | Format-List Program } else { Write-Host 'Rule is NOT installed.' }"

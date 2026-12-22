@@ -169,7 +169,7 @@ def main() -> None:
     ap.add_argument('--no-auto-sync-models', action='store_true', help='Disable automatic /v1/models sync on launch and in Temporary Chat')
     ap.add_argument('--update', action='store_true', help='Stage in temp dir and atomically replace existing Veil install')
     ap.add_argument('--no-keep-backup', action='store_true', help='Remove timestamped backup after verified swap')
-    ap.add_argument('--ui-browser', choices=['auto', 'brave', 'edge'], help='UI host browser (default: auto = Brave if installed, else Edge)')
+    ap.add_argument('--ui-browser', choices=list(setup_veil.UI_BROWSER_CHOICES), help='UI window host (default: webview2 = native desktop window; fallback auto/brave/edge)')
     ap.add_argument('--no-offline-ui-lock', action='store_true', help='Disable the default non-loopback network/DNS block on the UI window')
     ap.add_argument('--shortcut', action='store_true', help='Create a Desktop shortcut (Qwen Veil.lnk)')
     ap.add_argument('--allow-missing-brave', action='store_true', help='Proceed even if Brave browser is not detected')
