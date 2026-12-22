@@ -151,42 +151,38 @@ def navigate(b,action,values):
         return
     page=active_page(b,port)
     current=page['url']
-    if action in ('click','type','fill','enter') and len(values)==1 and re.fullmatch('@e[0-9]+',values[0]):
+    if action in ('type','fill','enter') and len(values)==1 and re.fullmatch('@e[0-9]+',values[0]):
         ref=values[0]
         def field():
             return next((l for l in b.command('snapshot','-i').splitlines() if '[ref='+ref[1:]+']' in l and re.match(r'^\s*-\s*(textbox|searchbox|combobox|spinbutton)\b',l,re.I)),None)
         label=field()
-        if label or action!='click':
-            if not label:raise ValueError('Choose a text field from links.')
-            site=origin(current)
-            if not is_full_access(b.profile):
-                if not session_memory.query(b.profile,'approved',site):raise RuntimeError('Current site is not approved')
-                approve('Allow field action?',site+'\nAction: '+action+' '+ref+' (once)')
-            value=''
-            if action in ('type','fill'):
-                if sys.stdin.isatty():raise ValueError('Pipe text via UTF-8 stdin.')
-                value=sys.stdin.buffer.read(65537).decode('utf-8-sig').removesuffix('\n').removesuffix('\r')
-                if not value or len(value)>16000 or '\0' in value:raise ValueError('Provide 1-16000 characters.')
-            site_guard.require(b.profile)
-            if b.endpoint()!=port or active_page(b,port)['id']!=page['id'] or b.command('get','url').strip()!=current or field()!=label:raise RuntimeError('Page changed. Refresh links.')
-            b.command('click',ref)
-            if action=='click':
-                print('Field clicked')
-                return
-        else:label=None
+        if not label:raise ValueError('Choose a text field from links.')
+        site=origin(current)
+        if not is_full_access(b.profile):
+            if not session_memory.query(b.profile,'approved',site):raise RuntimeError('Current site is not approved')
+            approve('Allow field action?',site+'\nAction: '+action+' '+ref+' (once)')
+        value=''
+        if action in ('type','fill'):
+            if sys.stdin.isatty():raise ValueError('Pipe text via UTF-8 stdin.')
+            value=sys.stdin.buffer.read(65537).decode('utf-8-sig').removesuffix('\n').removesuffix('\r')
+            if not value or len(value)>16000 or '\0' in value:raise ValueError('Provide 1-16000 characters.')
+        site_guard.require(b.profile)
+        if b.endpoint()!=port or active_page(b,port)['id']!=page['id'] or b.command('get','url').strip()!=current or field()!=label:raise RuntimeError('Page changed. Refresh links.')
+        b.command('click',ref)
     if action=='click' and len(values)==1 and re.fullmatch('@e[0-9]+',values[0]):
         href=b.command('get','attr',values[0],'href').strip()
         if href in ('','null','undefined','None') or href.startswith('javascript:'):
             if href.startswith('javascript:'):raise RuntimeError('Script links are blocked.')
             site=origin(current)
             full=is_full_access(b.profile)
-            if not full and not session_memory.query(b.profile,'approved',site):raise RuntimeError('Current site is not approved')
-            ref=values[0][1:]
-            snap=b.command('snapshot','-i')
-            label=next((line for line in snap.splitlines() if '[ref='+ref+']' in line and re.match(r'^\s*-\s*button\b',line,re.I)),None)
-            if not label:raise RuntimeError('Refresh the snapshot and choose an ordinary button.')
             if not full:
-                approve('Allow this button click?', 'Site: '+site+'\n\n'+label[:350]+'\n\nOne click only. Other sites still require site approval.')
+                if not session_memory.query(b.profile,'approved',site):raise RuntimeError('Current site is not approved')
+                ref=values[0][1:]
+                snap=b.command('snapshot','-i')
+                role_re=r'^\s*-\s*(button|tab|checkbox|radio|switch|menuitem|menuitemcheckbox|menuitemradio|option|treeitem|slider|link|textbox|searchbox|combobox|spinbutton)\b'
+                label=next((line for line in snap.splitlines() if '[ref='+ref+']' in line and re.match(role_re,line,re.I)),None)
+                if not label:raise RuntimeError('Control no longer matches ref '+values[0]+'. Run links/snapshot to refresh refs.')
+                approve('Allow this click?', 'Site: '+site+'\n\n'+label[:350]+'\n\nOne click only. Other sites still require site approval.')
                 if b.command('get','url').strip()!=current:raise RuntimeError('Page changed. Refresh and retry.')
                 new_snap=b.command('snapshot','-i')
                 new_label=next((line for line in new_snap.splitlines() if '[ref='+ref+']' in line),None)
@@ -228,10 +224,12 @@ def navigate(b,action,values):
         if action in ('type','fill','enter') and len(values)==1 and re.fullmatch('@e[0-9]+',values[0]):
             try:
                 site_guard.require(b.profile)
-                check="(()=>{const e=document.activeElement;return location.href==="+json.dumps(current)+" && document.hasFocus() && !!e && !e.disabled && !e.readOnly && (e.isContentEditable || e.tagName==='TEXTAREA' || (e.tagName==='INPUT' && /^(search|text|email|url|tel|number)$/.test(e.type)))})()"
-                def focused():
-                    return call('Runtime.evaluate',expression=check,returnByValue=True)['result'].get('value') is True
-                if not focused():raise ValueError()
+                check="(()=>{const e=document.activeElement;if(location.href!=="+json.dumps(current)+"||!document.hasFocus()||!e||e.disabled||e.readOnly)return 'unavailable';if(e.tagName==='INPUT'&&e.type==='password')return 'password';if(e.isContentEditable||e.tagName==='TEXTAREA'||(e.tagName==='INPUT'&&/^(search|text|email|url|tel|number)$/.test(e.type)))return 'ok';return 'unavailable'})()"
+                def field_state():
+                    return call('Runtime.evaluate',expression=check,returnByValue=True)['result'].get('value')
+                st=field_state()
+                if st=='password':raise PermissionError('Password fields are blocked for safety. Ask the user to type passwords directly in Brave.')
+                if st!='ok':raise ValueError()
                 if action=='enter':
                     for kind in ('keyDown','keyUp'):
                         call('Input.dispatchKeyEvent',type=kind,key='Enter',code='Enter',windowsVirtualKeyCode=13,**({'text':'\r'} if kind=='keyDown' else {}))
@@ -239,10 +237,11 @@ def navigate(b,action,values):
                     if action=='fill':
                         call('Input.dispatchKeyEvent',type='rawKeyDown',key='a',code='KeyA',modifiers=2,windowsVirtualKeyCode=65,commands=['selectAll'])
                         call('Input.dispatchKeyEvent',type='keyUp',key='a',code='KeyA',windowsVirtualKeyCode=65)
-                    if not focused():raise ValueError()
+                    if field_state()!='ok':raise ValueError()
                     call('Input.insertText',text=value)
                 print('Field action completed')
                 return
+            except PermissionError:raise
             except Exception:raise RuntimeError('Field unavailable or not editable. Refresh links.') from None
         if action=='open' and len(values)==1:
             target=values[0]
