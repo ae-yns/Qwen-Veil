@@ -13,40 +13,20 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SRC))
 import setup_veil  # noqa: E402
-
-# Stock Qwen Code content markers for locating the 7 patch target files on future versions.
-CONTENT_MARKERS = {
-    'acpAgent': ['isExitPlanMode', 'DAEMON_PERMISSION_CANCEL_REASON_META_KEY'],
-    'chunk-attachments': ['extractPartsFromUserMessage', 'normalizePartList', 'initialPartList'],
-    'chunk-permissions': ['this.mediator.request(', 'permissionTimeoutMs'],
-    'chunk-hooks': ['SURVIVING_HOOK_SUPERVISOR_SOURCE', 'QWEN_HOOK_COMMAND_ENV'],
-    'web-shell-js': ['listStandaloneSessionsPage', 'dropdownWrapperCompact', 'newTaskNav'],
-    'web-shell-html': ['<title>', 'index'],
-    'server': ['createServeApp', 'createMutationGate', 'attachment-uploads'],
-    'session': ['buildPermissionSuggestions', 'toolCall.confirmationDetails', 'runNonInteractive'],
-}
+import patch_engine  # noqa: E402
 
 
 def inspect_runtime(runtime: Path) -> tuple[bool, bool, str]:
     """Return (is_pinned_release, is_clean_manifest, detail_text)."""
-    manifest_path = runtime / 'checksums.json'
-    if not manifest_path.is_file():
-        return False, False, f'Missing checksums.json in {runtime}'
-    raw = manifest_path.read_bytes()
-    mf_sha = hashlib.sha256(raw).hexdigest()
-    files = json.loads(raw.decode('utf8'))
+    clean, files, mf_sha, missing, modified = patch_engine.verify_runtime_manifest(runtime)
+    if not files:
+        return False, False, f'Missing or invalid checksums.json in {runtime}'
     is_pinned = mf_sha == setup_veil.MANIFEST
-    modified = []
-    missing = []
-    for key, digest in files.items():
-        p = runtime / key
-        if not p.is_file():
-            missing.append(key)
-        elif hashlib.sha256(p.read_bytes()).hexdigest() != digest:
-            modified.append(key)
-    clean = not missing and not modified
+    meta = patch_engine.detect_runtime_meta(runtime)
+    ver = meta['version'] or 'unknown'
     lines = [
         f'Runtime: {runtime}',
+        f'Detected version: {ver}' + (f' (commit {meta["commit"][:12]})' if meta['commit'] else ''),
         f'Manifest SHA-256: {mf_sha}',
         f'Matches pinned {setup_veil.QWEN_VERSION}: {"YES" if is_pinned else "NO"}',
         f'Clean unmodified files: {len(files) - len(modified) - len(missing)}/{len(files)}',
@@ -58,25 +38,29 @@ def inspect_runtime(runtime: Path) -> tuple[bool, bool, str]:
     return is_pinned, clean, '\n'.join(lines)
 
 
-def scan_future_targets(runtime: Path) -> None:
-    """Best-effort read-only scan showing where patch targets live in a newer release."""
-    print('\nBundle scan (read-only; for porting patches/ to a newer Qwen Code release):')
-    candidates = [p for p in runtime.rglob('*.js') if 'node_modules' not in p.parts]
-    html_files = [p for p in runtime.rglob('index.html') if 'web-shell' in p.parts]
-    for label, markers in CONTENT_MARKERS.items():
-        if label == 'web-shell-html':
-            found = [str(p.relative_to(runtime)) for p in html_files]
-        else:
-            found = []
-            for p in candidates:
-                try:
-                    txt = p.read_text('utf8', errors='ignore')
-                except OSError:
-                    continue
-                if all(m in txt for m in markers):
-                    found.append(str(p.relative_to(runtime)))
-        status = ', '.join(found[:4]) if found else '(not found — inspect manually)'
-        print(f'  {label:20s}: {status}')
+def check_patch_compatibility(runtime: Path, features: set[str] | None = None) -> tuple[bool, str]:
+    """Run dynamic anchor resolution on a clean runtime and return (compatible, report)."""
+    mf = runtime / 'checksums.json'
+    if not mf.is_file():
+        return False, 'Missing checksums.json'
+    raw = mf.read_bytes()
+    files = json.loads(raw.decode('utf8'))
+    mf_sha = hashlib.sha256(raw).hexdigest()
+    plan = patch_engine.plan_patches(
+        runtime,
+        files,
+        features=features,
+        pinned_manifest=setup_veil.MANIFEST,
+        manifest_sha256=mf_sha,
+    )
+    return plan.ok, patch_engine.format_plan_summary(plan)
+
+
+def scan_future_targets(runtime: Path) -> bool:
+    """Run full dynamic patch compatibility check and print exact anchor/offset summary."""
+    ok, summary = check_patch_compatibility(runtime, features=None)
+    print('\n' + summary)
+    return ok
 
 
 def _default_installer() -> Path | None:
@@ -92,9 +76,10 @@ def _run_with_runtime(runtime: Path, args: argparse.Namespace) -> int:
     print('\n' + report)
 
     if args.mode == 'check':
-        if not (is_pinned and clean):
-            scan_future_targets(runtime)
-        return 0
+        if clean:
+            compat = scan_future_targets(runtime)
+            return 0 if (is_pinned or compat) else 3
+        return 2
 
     if not clean:
         print('\nSTOPPED: Runtime is modified or incomplete. Refusing to patch over modified files.')
@@ -103,12 +88,17 @@ def _run_with_runtime(runtime: Path, args: argparse.Namespace) -> int:
         return 2
 
     if not is_pinned:
-        scan_future_targets(runtime)
-        print(f'\nSTOPPED: This runtime does not match the pinned {setup_veil.QWEN_VERSION} release.')
-        print('The 7 patch specs in patches/ must be regenerated and reviewed before installing.')
-        print('Your skills/, browser/, and chat/strict_proxy.py remain compatible without rewriting.')
-        print('Your existing Veil installation was NOT modified.')
-        return 3
+        selected = None
+        if args.preset or args.components:
+            selected = setup_veil.select(args.preset, args.components)
+        compat, summary = check_patch_compatibility(runtime, features=selected)
+        print('\n' + summary)
+        if not compat:
+            print('\nSTOPPED: Dynamic offset calculation failed for this Qwen Code Desktop version.')
+            print('One or more upstream hooks changed. Your existing Veil installation was NOT modified.')
+            print('Your skills/, browser/, and chat/strict_proxy.py remain compatible once patches are updated.')
+            return 3
+        print('\nDynamic offset calculation succeeded — proceeding to staged patching + live headless server self-test.')
 
     cmd = [
         sys.executable,

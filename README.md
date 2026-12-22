@@ -10,7 +10,7 @@ Veil installs into its own isolated working copy (`%LOCALAPPDATA%\Qwen Veil` by 
 
 ## What's included
 
-- **All-in-One Setup Wizard (`Qwen-Veil-Setup.cmd`):** Single native Windows GUI installer (with full CLI mode) that checks **Brave** and **7-Zip** upfront (with 1-click `winget` install buttons), auto-detects running local model servers, lets you configure a default model plus multiple additional models (with `/v1/models` auto-sync), optionally downloads and SHA-256-verifies the official **Qwen Code Desktop `0.30.9`** release directly from `QwenLM/qwen-code` GitHub Releases (never executing the `.exe`), stages and validates every file atomically, and creates a Desktop shortcut.
+- **All-in-One Setup Wizard (`Qwen-Veil-Setup.cmd`):** Single native Windows GUI installer (with full CLI mode) that checks **WebView2**, **Brave**, and **7-Zip** upfront (with 1-click `winget` install buttons), auto-detects running local model servers, lets you configure a default model plus multiple additional models (with `/v1/models` auto-sync), downloads and SHA-256-verifies either the pinned **Qwen Code Desktop `0.30.9`** release or the **latest Desktop release** directly from `QwenLM/qwen-code` GitHub Releases (never executing the `.exe`), dynamically calculates patch offsets with fail-closed staging self-testing for newer compatible versions, stages and validates every file atomically, and creates a Desktop shortcut.
 - **Multi-Engine & Multi-Model Support (`engine.json`):** Works out of the box with **Basalt (`:8080`)**, **Basalt-Ada (`:18082`)**, **Strata (`:8080`)**, **LM Studio (`:1234`)**, **llama.cpp / llama-server (`:8080`)**, **Ollama (`:11434`)**, **vLLM (`:8000`)**, or any custom local/LAN OpenAI-compatible endpoint. Add multiple models during setup or anytime via `[M] Models` in the Veil console, and optionally auto-sync newly loaded models from `/v1/models` on startup and in Temporary Chat.
 - **Temporary Chat (`temp`):** Ephemeral chats with no history or memory writes, `Unpersonalized` / `Personalized` toggle, No-tools attachment extraction (`pypdf`, `openpyxl`, `defusedxml`), live model refresh, and optional one-click save to Normal Chat.
 - **Strict `anyOf` Tool Proxy (`strict`, `Strict: ON` default):** Standalone loopback OpenAI-compatible proxy (`chat/strict_proxy.py` on `127.0.0.1:18083` -> your configured engine) that works **with or without Brave / `agent-browser`**. Dual-renders parameter descriptions, splits `skill` routing cleanly, batches up to 4 parallel file calls, automatically retries without `chat_template_kwargs` if an engine returns HTTP `400`, and supports live mid-run **Strict: ON / OFF** switching. Measured at **`194/209 (92.8%)`** across the isolated tool-calling matrix (`100%` on skill routing and file ops) on **Qwen4-35B-A3B (`Q4_K_XL`)**. See [BENCHMARKS.md](BENCHMARKS.md).
@@ -48,14 +48,14 @@ For full component details and maintenance notes, see [INTEGRATION.md](INTEGRATI
 - **7-Zip (`7z.exe`):** Required only when extracting `Qwen-Code-Desktop_0.30.9_x64-setup.exe` safely without running it (Setup wizard checks and offers 1-click `winget install 7zip.7zip`)
 - **Model server:** Any OpenAI-compatible local server (**Basalt**, **Basalt-Ada**, **Strata**, **LM Studio**, **llama.cpp**, **Ollama**, **vLLM**, or custom URL; vision-capable model recommended)
 
-No model weights or upstream Qwen binaries are bundled in this repository. During setup, Veil can either use an existing clean Qwen Code Desktop `0.30.9` runtime or download the official `0.30.9` release directly from `QwenLM/qwen-code` with full SHA-256 verification.
+No model weights or upstream Qwen binaries are bundled in this repository. During setup, Veil can use an existing clean Qwen Code Desktop runtime (`0.30.9` verified pinned, or any newer compatible Desktop release via dynamic offset calculation + live staging self-test) or download directly from `QwenLM/qwen-code` with SHA-256 verification.
 
 ## Install
 
 1. Clone this repository or extract the source ZIP into a folder separate from Qwen.
 2. Double-click **`Qwen-Veil-Setup.cmd`** to open the native Windows Setup wizard:
    - Check the **Environment Checks** bar (install **Brave** / **7-Zip** in one click if missing).
-   - Pick your **Qwen Code `0.30.9` runtime source** (existing clean install, 1-click official GitHub download, or browse a local `.exe`/folder).
+   - Pick your **Qwen Code Desktop runtime source** (existing clean install, 1-click GitHub download of pinned `0.30.9` or latest Desktop release, or browse a local `.exe`/folder).
    - Select your **Inference Engine** (or click **Auto-Detect Running**), fetch models from `/v1/models`, and choose your default model plus any additional models to include in the model switcher.
    - Check which features and local skills to include (or pick a quick preset: **Full Veil**, **Temporary Chat**, **All Skills**, **Local Only**). **Strict Tools Proxy (`strict`)** is independent and works even if you skip Isolated Brave / `agent-browser`.
    - Click **Install Qwen Veil** (or **Update Qwen Veil** if already installed).
@@ -92,8 +92,10 @@ No model weights or upstream Qwen binaries are bundled in this repository. Durin
 Useful CLI flags:
 - `--engine {basalt,basalt-ada,strata,lmstudio,llama-cpp,ollama,vllm,custom}` and `--upstream <url>`: choose any OpenAI-compatible endpoint (`--api-key <key>` defaults to `"local"`).
 - `--model <id>` and `--models <id1,id2>`: set your default model and include additional models in the model switcher (`--no-auto-sync-models` disables automatic `/v1/models` syncing on startup and in Temporary Chat).
-- `--download-runtime`: downloads official `Qwen-Code-Desktop_0.30.9_x64-setup.exe` from `QwenLM/qwen-code` GitHub Releases, verifies SHA-256, and extracts `qwen-code-desktop.exe` and `runtime\qwen-code\*` via 7-Zip without running the `.exe`.
-- `--runtime <dir-or-exe>`: use a clean runtime folder or local NSIS `.exe` directly.
+- `--download-runtime`: downloads pinned official `Qwen-Code-Desktop_0.30.9_x64-setup.exe` from `QwenLM/qwen-code` GitHub Releases, verifies SHA-256, and extracts `qwen-code-desktop.exe` and `runtime\qwen-code\*` via 7-Zip without running the `.exe`.
+- `--download-latest`: queries `QwenLM/qwen-code` GitHub Releases for the latest stable Windows x64 Desktop installer, verifies GitHub's published SHA-256 digest, dynamically calculates patch offsets (`patch_engine.py`), and runs a live headless staging server self-test before promoting (aborting cleanly without touching your existing install if any upstream hook changed).
+- `--runtime <dir-or-exe>`: use a clean runtime folder or local NSIS `.exe` directly (works for pinned `0.30.9` and compatible newer Desktop releases).
+- `--smoke-test-server`: force the live headless staging server self-test even on pinned releases (runs automatically on every dynamically patched version).
 - `--ui-browser {webview2,auto,brave,edge}` and `--no-offline-ui-lock`: configure the isolated UI window (default `webview2` native desktop; stored in `ui.json`).
 - Isolated Brave allows cookies for `challenges.cloudflare.com` by default and clears cookies on exit. Uncheck the exception in Setup or pass `--no-cloudflare-cookie-exception` to skip it.
 - `--shortcut` / `--no-shortcut`: control Desktop shortcut (`Qwen Veil.lnk`) creation.
@@ -119,7 +121,7 @@ Close temporary chats, the dedicated Brave window, and the Veil window (`Window-
 ## Repository layout
 
 - `Qwen-Veil-Setup.cmd`, `veil_setup_gui.py`: unified Windows Setup wizard (GUI + CLI dispatcher, Brave/7-Zip preflight, engine auto-detection, official `0.30.9` verified downloader)
-- `setup_veil.py`, `check_runtime.py`: disposable-staging atomic installer, SHA-256 verifier, runtime scanner, and rewind engine
+- `setup_veil.py`, `patch_engine.py`, `check_runtime.py`: disposable-staging atomic installer, dynamic anchor-based offset calculator & fail-closed compatibility engine, SHA-256 verifier, live staging self-tester, and rewind engine
 - `Veil.py`: isolated Veil server, strict-proxy supervisor, and offline-locked Brave/Edge UI launcher
 - `patches/`: 8 feature-tagged patch specs pinned to Qwen Code Desktop `0.30.9` (including `windowsHide` fix for `0.30.9` Windows hooks)
 - `chat/`: Temporary Chat client/server fragments, attachment extractor, and `strict_proxy.py`

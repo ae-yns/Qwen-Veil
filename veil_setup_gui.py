@@ -172,6 +172,11 @@ class VeilSetupApp:
         self.dest_var = tk.StringVar(value=str(base / 'Qwen Veil'))
 
         self.runtime_mode = tk.StringVar(value='download')
+        self.download_channels = [
+            f'Pinned {setup_veil.QWEN_VERSION} (verified)',
+            'Latest Desktop release (auto-patch)',
+        ]
+        self.download_channel_var = tk.StringVar(value=self.download_channels[0])
         self.runtime_path_var = tk.StringVar(value='')
 
         self.engine_keys = list(setup_veil.ENGINE_PRESETS.keys())
@@ -194,7 +199,7 @@ class VeilSetupApp:
         self.status_var = tk.StringVar(value='Ready')
 
         # Auto-select best initial runtime source
-        if setup_veil.is_clean_pinned_runtime_dir(self.default_runtime):
+        if setup_veil.is_clean_pinned_runtime_dir(self.default_runtime) or setup_veil.is_clean_runtime_dir(self.default_runtime):
             self.runtime_mode.set('installed')
         else:
             local_exe = setup_veil.find_local_installer()
@@ -304,11 +309,11 @@ class VeilSetupApp:
         self.btn_refresh.pack(side='right')
         self.brave_warn = tk.Label(c1, text='', bg=CARD, fg=WARN, font=('Segoe UI', 9), anchor='w', wraplength=780, justify='left')
 
-        # Card 2: Qwen Code 0.30.9 Runtime Source
-        c2 = self._mk_card(self.body, f'2. Qwen Code Desktop {setup_veil.QWEN_VERSION} Runtime')
+        # Card 2: Qwen Code Desktop Runtime Source
+        c2 = self._mk_card(self.body, '2. Qwen Code Desktop Runtime')
         self.rb_installed = tk.Radiobutton(
             c2,
-            text=f'Use existing clean Qwen Code Desktop {setup_veil.QWEN_VERSION} runtime',
+            text='Use existing clean Qwen Code Desktop runtime (auto-patches compatible versions)',
             variable=self.runtime_mode,
             value='installed',
             bg=CARD,
@@ -321,9 +326,11 @@ class VeilSetupApp:
             command=self._update_runtime_hint,
         )
         self.rb_installed.pack(fill='x')
+        dl_row = tk.Frame(c2, bg=CARD)
+        dl_row.pack(fill='x', pady=(2, 0))
         self.rb_download = tk.Radiobutton(
-            c2,
-            text=f'Download official {setup_veil.QWEN_VERSION} installer from GitHub (51.3 MB, SHA-256 verified — never executed)',
+            dl_row,
+            text='Download official installer from GitHub (SHA-256 verified, never executed):',
             variable=self.runtime_mode,
             value='download',
             bg=CARD,
@@ -335,10 +342,20 @@ class VeilSetupApp:
             anchor='w',
             command=self._update_runtime_hint,
         )
-        self.rb_download.pack(fill='x', pady=(2, 0))
+        self.rb_download.pack(side='left')
+        self.download_channel_combo = ttk.Combobox(
+            dl_row,
+            textvariable=self.download_channel_var,
+            values=self.download_channels,
+            state='readonly',
+            style='Dark.TCombobox',
+            width=30,
+        )
+        self.download_channel_combo.pack(side='left', padx=(8, 0))
+        self.download_channel_combo.bind('<<ComboboxSelected>>', lambda _e: (self.runtime_mode.set('download'), self._update_runtime_hint()))
         self.rb_local = tk.Radiobutton(
             c2,
-            text='Use local setup .exe or clean runtime folder:',
+            text='Use local setup .exe or clean runtime folder (any compatible Desktop version):',
             variable=self.runtime_mode,
             value='local',
             bg=CARD,
@@ -747,7 +764,8 @@ class VeilSetupApp:
             self.sz_lbl.configure(text='7-Zip: Missing (needed for .exe)', fg=WARN)
             self.btn_install_7z.pack(side='left', padx=(0, 8), after=self.sz_lbl)
 
-        installed_ok = setup_veil.is_clean_pinned_runtime_dir(self.default_runtime)
+        installed_pinned = setup_veil.is_clean_pinned_runtime_dir(self.default_runtime)
+        installed_ok = installed_pinned or setup_veil.is_clean_runtime_dir(self.default_runtime)
         self.rb_installed.configure(state='normal' if installed_ok else 'disabled')
         if not installed_ok and self.runtime_mode.get() == 'installed':
             self.runtime_mode.set('download')
@@ -774,10 +792,31 @@ class VeilSetupApp:
     def _update_runtime_hint(self) -> None:
         mode = self.runtime_mode.get()
         if mode == 'installed':
-            self.runtime_hint.configure(text='Verified clean local 0.30.9 runtime manifest found. No download or 7-Zip needed.', fg=OK)
+            if setup_veil.is_clean_pinned_runtime_dir(self.default_runtime):
+                self.runtime_hint.configure(
+                    text=f'Verified pinned local {setup_veil.QWEN_VERSION} runtime found. No download or 7-Zip needed.',
+                    fg=OK,
+                )
+            else:
+                meta = setup_veil.patch_engine.detect_runtime_meta(self.default_runtime)
+                ver = meta.get('version') or 'custom'
+                self.runtime_hint.configure(
+                    text=f'Local Qwen Code {ver} runtime found — Veil will calculate offsets dynamically and self-test in staging.',
+                    fg=OK,
+                )
         elif mode == 'download':
+            use_latest = self.download_channel_var.get().startswith('Latest')
             if self.seven_zip_path:
-                self.runtime_hint.configure(text='Downloads official 0.30.9 installer from QwenLM/qwen-code, verifies SHA-256, and extracts safely via 7-Zip.', fg=MUTED)
+                if use_latest:
+                    self.runtime_hint.configure(
+                        text='Downloads the latest Qwen Code Desktop release from GitHub, verifies SHA-256, calculates offsets, and self-tests in staging.',
+                        fg=MUTED,
+                    )
+                else:
+                    self.runtime_hint.configure(
+                        text=f'Downloads pinned {setup_veil.QWEN_VERSION} installer from QwenLM/qwen-code, verifies SHA-256, and extracts safely via 7-Zip.',
+                        fg=MUTED,
+                    )
             else:
                 self.runtime_hint.configure(text='7-Zip is needed to safely extract the downloaded .exe without executing it — click "Install 7-Zip" above.', fg=WARN)
         else:
@@ -785,7 +824,10 @@ class VeilSetupApp:
             if p and p.suffix.lower() == '.exe' and not self.seven_zip_path:
                 self.runtime_hint.configure(text='7-Zip is required to safely extract an .exe installer without running it — click "Install 7-Zip" above.', fg=WARN)
             else:
-                self.runtime_hint.configure(text='Provide a clean 0.30.9 runtime folder or official Qwen-Code-Desktop_0.30.9_x64-setup.exe.', fg=MUTED)
+                self.runtime_hint.configure(
+                    text=f'Provide a clean Qwen Code Desktop runtime folder or setup .exe (pinned {setup_veil.QWEN_VERSION} or newer compatible release).',
+                    fg=MUTED,
+                )
 
     def _refresh_destination_state(self) -> None:
         raw = self.dest_var.get().strip()
@@ -1057,16 +1099,18 @@ class VeilSetupApp:
                 if mode == 'installed':
                     runtime_input = self.default_runtime
                 elif mode == 'download':
-                    self.q.put(('status', f'Downloading official {setup_veil.OFFICIAL_INSTALLER_NAME}...'))
+                    use_latest = self.download_channel_var.get().startswith('Latest')
+                    lbl = 'latest Qwen Code Desktop' if use_latest else f'official {setup_veil.QWEN_VERSION}'
+                    self.q.put(('status', f'Downloading {lbl} from GitHub Releases...'))
                     def _prog(dl: int, tot: int) -> None:
                         pct = int(min(100, (dl / max(1, tot)) * 100))
-                        self.q.put(('progress', (pct, f'Downloading official 0.30.9... {dl / 1e6:.1f} / {tot / 1e6:.1f} MB ({pct}%)')))
-                    runtime_input = setup_veil.download_official_installer(progress_cb=_prog)
+                        self.q.put(('progress', (pct, f'Downloading {lbl}... {dl / 1e6:.1f} / {tot / 1e6:.1f} MB ({pct}%)')))
+                    runtime_input = setup_veil.download_official_installer(progress_cb=_prog, latest=use_latest)
                 else:
                     assert local_src is not None
                     runtime_input = local_src.expanduser().resolve()
 
-                self.q.put(('indeterminate', 'Staging, verifying 4,231 files, patching, and installing dependencies...'))
+                self.q.put(('indeterminate', 'Staging, verifying stock files, calculating/applying patches, and self-testing...'))
                 if runtime_input.is_file() and runtime_input.suffix.lower() == '.exe':
                     with tempfile.TemporaryDirectory(prefix='veil-extract-') as td:
                         extracted = setup_veil.extract_installer_runtime(runtime_input, Path(td))
@@ -1151,17 +1195,20 @@ class VeilSetupApp:
                         extracted = setup_veil.extract_installer_runtime(target, Path(td))
                         pinned, clean, report = check_runtime.inspect_runtime(extracted)
                         print(report)
-                        if not (pinned and clean):
-                            check_runtime.scan_future_targets(extracted)
+                        compat = check_runtime.scan_future_targets(extracted) if clean else False
                 else:
                     pinned, clean, report = check_runtime.inspect_runtime(target)
                     print(report)
-                    if not (pinned and clean):
-                        check_runtime.scan_future_targets(target)
-                self.q.put(('check_done', (pinned and clean)))
+                    compat = check_runtime.scan_future_targets(target) if clean else False
+                if pinned and clean:
+                    self.q.put(('check_done', (True, f'Runtime matches clean pinned {setup_veil.QWEN_VERSION}.')))
+                elif clean and compat:
+                    self.q.put(('check_done', (True, 'Clean runtime is compatible via dynamic offset calculation.')))
+                else:
+                    self.q.put(('check_done', (False, 'Runtime is modified or incompatible (see log).')))
             except Exception as exc:
                 self.q.put(('log', f'Check error: {exc}\n'))
-                self.q.put(('check_done', False))
+                self.q.put(('check_done', (False, 'Runtime check failed (see log).')))
             finally:
                 sys.stdout, sys.stderr = old_out, old_err
 
@@ -1282,10 +1329,10 @@ class VeilSetupApp:
                     self._set_busy(False, f'{label} installation finished.' if rc == 0 else f'{label} installation failed (exit {rc}).')
                     self._refresh_preflight()
                 elif kind == 'check_done':
-                    ok = payload
+                    ok, msg = payload
                     self.progress.stop()
                     self.progress.configure(mode='determinate', value=100 if ok else 0)
-                    self._set_busy(False, 'Runtime matches clean pinned 0.30.9.' if ok else 'Runtime check finished (see log).')
+                    self._set_busy(False, msg)
                 elif kind == 'install_done':
                     ok, info = payload
                     self.progress.stop()
