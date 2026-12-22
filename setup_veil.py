@@ -405,10 +405,57 @@ def validate_veil_dir(dst: Path) -> None:
         raise ValueError(f'Unrecognized installation at {dst}. Nothing moved or modified.')
 
 
+def stop_veil_processes(dst: Path) -> list[str]:
+    """Stop any lingering background processes scoped strictly inside a verified Veil folder."""
+    prefix = str(dst.resolve()).rstrip('\\/') + '\\'
+    skip_pids = {os.getpid(), os.getppid()}
+    ps = (
+        "$root = $env:VEIL_STOP_ROOT; "
+        "$rootSlash = $root.Replace('\\', '/'); "
+        "$skip = @($env:VEIL_SKIP_PIDS -split ',' | Where-Object { $_ } | ForEach-Object { [int]$_ }); "
+        "$hits = @(); "
+        "foreach ($p in (Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) { "
+        "  if ($skip -contains [int]$p.ProcessId) { continue } "
+        "  $exe = [string]$p.ExecutablePath; "
+        "  $cmd = [string]$p.CommandLine; "
+        "  if ($cmd -match 'veil_setup_gui\\.py|setup_veil\\.py') { continue } "
+        "  $match = ($exe.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) "
+        "    -or ($cmd.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) "
+        "    -or ($cmd.IndexOf($rootSlash, [System.StringComparison]::OrdinalIgnoreCase) -ge 0); "
+        "  if ($match) { "
+        "    try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop; $hits += ($p.Name + ' (PID ' + $p.ProcessId + ')') } catch {} "
+        "  } "
+        "} "
+        "$hits -join '; '"
+    )
+    env = dict(os.environ)
+    env['VEIL_STOP_ROOT'] = prefix
+    env['VEIL_SKIP_PIDS'] = ','.join(str(p) for p in skip_pids if p > 0)
+    try:
+        res = subprocess.run(
+            ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        out = res.stdout.strip()
+        if out:
+            time.sleep(0.8)
+            return [x.strip() for x in out.split(';') if x.strip()]
+    except Exception:
+        pass
+    return []
+
+
 def archive(dst: Path) -> Path:
     validate_veil_dir(dst)
+    stopped = stop_veil_processes(dst)
+    if stopped:
+        print('Stopped lingering Qwen Veil background process(es):', ', '.join(stopped), flush=True)
     out = dst.with_name(dst.name + datetime.datetime.now().strftime('.rewound-%Y%m%d-%H%M%S-%f'))
-    dst.rename(out)
+    _rename_with_retry(dst, out, retries=8, delay=0.3)
     print('Preserved private files in', out)
     return out
 
@@ -1028,13 +1075,16 @@ def build(
         print('Staging verification passed. Promoting atomically...', flush=True)
 
         if updating:
+            stopped = stop_veil_processes(dst)
+            if stopped:
+                print('Stopped lingering Qwen Veil background process(es):', ', '.join(stopped), flush=True)
             backup = dst.with_name(f'{dst.name}.backup-{ts}')
             try:
-                _rename_with_retry(dst, backup, retries=3, delay=0.25)
+                _rename_with_retry(dst, backup, retries=6, delay=0.35)
             except OSError as exc:
                 raise RuntimeError(
-                    f'Could not move existing installation at {dst} (is Qwen Veil still running?). '
-                    'Your current installation was NOT modified.'
+                    f'Could not move existing installation at {dst} (a file or folder inside it is still locked). '
+                    'Close any open terminal/Explorer window inside that folder and retry. Your current installation was NOT modified.'
                 ) from exc
             try:
                 _rename_with_retry(stage, dst, retries=8, delay=0.3)

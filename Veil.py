@@ -1,6 +1,7 @@
 from pathlib import Path
 from urllib.parse import urlsplit
-import ipaddress,os,re,sys,subprocess as sp,time,secrets,json,urllib.request as req,urllib.error,socket,threading
+import ctypes,ipaddress,os,re,sys,subprocess as sp,time,secrets,json,urllib.request as req,urllib.error,socket,threading
+from ctypes import wintypes
 v=Path(__file__).resolve().parent
 features=json.loads((v/'features.json').read_text('utf8'))
 ui_path=v/'ui.json'
@@ -47,6 +48,36 @@ _no_proxy=','.join(dict.fromkeys(['127.0.0.1','localhost']+([_up_host] if _direc
 def request(path,data=None):
  headers={'Authorization':'Bearer '+token,'Origin':url,'Sec-Fetch-Site':'same-origin','X-Temporary-Chat':'1','Content-Type':'application/json'}
  with opener.open(req.Request(url+path,data=None if data is None else json.dumps(data).encode(),headers=headers),timeout=5) as resp:return resp.read()
+_kill_job=None
+def _init_kill_job():
+ global _kill_job
+ if _kill_job or os.name!='nt':return _kill_job
+ try:
+  class _IO(ctypes.Structure):
+   _fields_=[(n,ctypes.c_uint64) for n in ('r','w','o','rt','wt','ot')]
+  class _BASIC(ctypes.Structure):
+   _fields_=[('ut',ctypes.c_int64),('jt',ctypes.c_int64),('flags',wintypes.DWORD),('minw',ctypes.c_size_t),('maxw',ctypes.c_size_t),('apl',wintypes.DWORD),('aff',ctypes.c_size_t),('pc',wintypes.DWORD),('sc',wintypes.DWORD)]
+  class _EXT(ctypes.Structure):
+   _fields_=[('basic',_BASIC),('io',_IO),('pm',ctypes.c_size_t),('jm',ctypes.c_size_t),('ppm',ctypes.c_size_t),('pjm',ctypes.c_size_t)]
+  k32=ctypes.WinDLL('kernel32',use_last_error=True)
+  k32.CreateJobObjectW.restype=wintypes.HANDLE
+  k32.CreateJobObjectW.argtypes=[wintypes.LPVOID,wintypes.LPCWSTR]
+  k32.SetInformationJobObject.argtypes=[wintypes.HANDLE,ctypes.c_int,wintypes.LPVOID,wintypes.DWORD]
+  job=k32.CreateJobObjectW(None,None)
+  if not job:return None
+  info=_EXT()
+  info.basic.flags=0x2000 # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+  if k32.SetInformationJobObject(job,9,ctypes.byref(info),ctypes.sizeof(info)):_kill_job=job
+ except Exception:pass
+ return _kill_job
+def _track_child(proc):
+ job=_init_kill_job()
+ if not job or not proc or not getattr(proc,'_handle',None):return
+ try:
+  k32=ctypes.WinDLL('kernel32',use_last_error=True)
+  k32.AssignProcessToJobObject.argtypes=[wintypes.HANDLE,wintypes.HANDLE]
+  k32.AssignProcessToJobObject(job,int(proc._handle))
+ except Exception:pass
 def start():
  with socket.socket() as sock:sock.bind(('127.0.0.1',port))
  env={k:v for k,v in os.environ.items() if not k.upper().startswith(('QWEN_','OPENAI_','ANTHROPIC_','GEMINI_','NODE_OPTIONS'))}
@@ -55,6 +86,7 @@ def start():
  if 'alerts' not in features:env.pop('BASALT_DESKTOP_DUAL_REVIEW',None)
  env['PATH']=str(r/'DocumentTools/qwen-bin')+';'+env.get('PATH','')
  proc=sp.Popen([runtime/'node/node.exe',runtime/'lib/cli-entry.js','serve','--hostname','127.0.0.1','--port',str(port),'--web','--require-auth','--no-token-qr','--workspace',v/'Workspace','--conversations-dir',v/'Conversations'],cwd=v/'Workspace',env=env,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.PIPE,creationflags=sp.CREATE_NO_WINDOW)
+ _track_child(proc)
  errors=[]
  def drain():
   for line in proc.stderr:
@@ -159,6 +191,7 @@ def show():
 def start_strict_proxy():
  if not strict_script.is_file():return None
  proc=sp.Popen([py,'-B',str(strict_script),'--host','127.0.0.1','--port',str(strict_port),'--upstream',upstream,'--flag-file',str(strict_flag)],stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW)
+ _track_child(proc)
  for _ in range(40):
   if proc.poll()!=None:raise RuntimeError('Strict tools proxy stopped during startup.')
   try:
@@ -307,7 +340,8 @@ def main():
    prompt='[O] Reopen Veil   [M] Models   '
    if strict_script.is_file():prompt+='[S] Toggle strict tools   '
    if 'alerts' in features:prompt+='[T] Test alert   [A] Toggle alerts   '
-   choice=input(prompt+'[Q] Quit Veil\n> ').lower().strip()
+   try:choice=input(prompt+'[Q] Quit Veil\n> ').lower().strip()
+   except (EOFError,KeyboardInterrupt):break
    if choice=='q':break
    if choice=='o':show()
    if choice=='m':_manage_models()
