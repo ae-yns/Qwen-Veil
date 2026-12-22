@@ -4,6 +4,10 @@ Qwen Veil is a modular, privacy-focused customization suite for [Qwen Code](http
 
 Veil installs into its own isolated working copy (`%LOCALAPPDATA%\Qwen Veil` by default) with a separate profile, workspace, and conversations folder — leaving your upstream Qwen Code Desktop installation untouched.
 
+| Normal Chat (`Brave: Ask`, `Auto-save OFF`, `Strict: ON`) | Temporary Chat (`Unpersonalized`, `No history or memory writes`) |
+|---|---|
+| ![Qwen Veil Normal Chat](docs/screenshots/normal-chat.png) | ![Qwen Veil Temporary Chat](docs/screenshots/temporary-chat.png) |
+
 ## What's included
 
 - **All-in-One Setup Wizard (`Qwen-Veil-Setup.cmd`):** Single native Windows GUI installer (with full CLI mode) that checks **Brave** and **7-Zip** upfront (with 1-click `winget` install buttons), auto-detects running local model servers and fetches `/v1/models`, optionally downloads and SHA-256-verifies the official **Qwen Code Desktop `0.30.9`** release directly from `QwenLM/qwen-code` GitHub Releases (never executing the `.exe`), stages and validates every file atomically, and creates a Desktop shortcut.
@@ -57,6 +61,10 @@ No model weights or upstream Qwen binaries are bundled in this repository. Durin
    - Click **Install Qwen Veil** (or **Update Qwen Veil** if already installed).
 3. Start your local model server, then launch **Qwen Veil** from your Desktop shortcut (or `%LOCALAPPDATA%\Qwen Veil\Start Qwen Veil.cmd`).
    - Keep the console window open: **`O`** reopens the UI window, **`S`** toggles strict `anyOf` tool mode (when `temp` or `browser` is installed), **`T`** previews alerts / **`A`** toggles alerts (when `alerts` is installed), and **`Q`** stops Veil cleanly.
+
+<p align="center">
+  <img src="docs/screenshots/setup-wizard.png" alt="Qwen Veil Setup Wizard" width="760">
+</p>
 
 | Preset | What it installs |
 |---|---|

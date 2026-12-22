@@ -82,12 +82,14 @@ class VeilSetupApp:
 
         self.root.title(f'Qwen Veil Setup — Qwen Code Desktop {setup_veil.QWEN_VERSION}')
         self.root.configure(bg=BG)
-        self.root.minsize(780, 680)
+        scale = max(1.0, self.root.winfo_fpixels('1i') / 96.0)
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        w = min(880, max(780, sw - 80))
-        h = min(840, max(680, sh - 90))
-        self.root.geometry(f'{w}x{h}+{max(20, (sw - w) // 2)}+{max(16, (sh - h) // 2)}')
+        w = min(sw - 60, max(int(880 * scale), 880))
+        h = min(sh - 80, max(int(820 * scale), 760))
+        self.root.minsize(min(w, int(740 * scale)), min(h, int(600 * scale)))
+        self.root.geometry(f'{w}x{h}+{max(20, (sw - w) // 2)}+{max(12, (sh - h) // 2)}')
+        self._apply_dark_titlebar()
 
         self._configure_styles()
         self._init_vars()
@@ -97,6 +99,16 @@ class VeilSetupApp:
         if not smoke_test:
             self._detect_engines_async(initial=True)
             self.root.after(60, self._poll_queue)
+
+    def _apply_dark_titlebar(self) -> None:
+        try:
+            self.root.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            val = ctypes.c_int(1)
+            for attr in (20, 19):
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val))
+        except Exception:
+            pass
 
     def _configure_styles(self) -> None:
         style = ttk.Style(self.root)
@@ -281,7 +293,7 @@ class VeilSetupApp:
         c2 = self._mk_card(self.body, f'2. Qwen Code Desktop {setup_veil.QWEN_VERSION} Runtime')
         self.rb_installed = tk.Radiobutton(
             c2,
-            text=f'Use clean installed runtime ({self.default_runtime})',
+            text=f'Use existing clean Qwen Code Desktop {setup_veil.QWEN_VERSION} runtime',
             variable=self.runtime_mode,
             value='installed',
             bg=CARD,
@@ -290,12 +302,13 @@ class VeilSetupApp:
             activebackground=CARD,
             activeforeground=FG,
             font=('Segoe UI', 9),
+            anchor='w',
             command=self._update_runtime_hint,
         )
-        self.rb_installed.pack(anchor='w')
+        self.rb_installed.pack(fill='x')
         self.rb_download = tk.Radiobutton(
             c2,
-            text=f'Download official {setup_veil.OFFICIAL_INSTALLER_NAME} (51.3 MB, SHA-256 verified from GitHub — never executed)',
+            text=f'Download official {setup_veil.QWEN_VERSION} installer from GitHub (51.3 MB, SHA-256 verified — never executed)',
             variable=self.runtime_mode,
             value='download',
             bg=CARD,
@@ -304,9 +317,10 @@ class VeilSetupApp:
             activebackground=CARD,
             activeforeground=FG,
             font=('Segoe UI', 9),
+            anchor='w',
             command=self._update_runtime_hint,
         )
-        self.rb_download.pack(anchor='w', pady=(2, 0))
+        self.rb_download.pack(fill='x', pady=(2, 0))
         self.rb_local = tk.Radiobutton(
             c2,
             text='Use local setup .exe or clean runtime folder:',
@@ -318,12 +332,13 @@ class VeilSetupApp:
             activebackground=CARD,
             activeforeground=FG,
             font=('Segoe UI', 9),
+            anchor='w',
             command=self._update_runtime_hint,
         )
-        self.rb_local.pack(anchor='w', pady=(2, 0))
+        self.rb_local.pack(fill='x', pady=(2, 0))
         r_row = tk.Frame(c2, bg=CARD)
         r_row.pack(fill='x', padx=(22, 0), pady=(4, 0))
-        self.runtime_entry = self._mk_entry(r_row, self.runtime_path_var, width=56)
+        self.runtime_entry = self._mk_entry(r_row, self.runtime_path_var, width=36)
         self.runtime_entry.pack(side='left', fill='x', expand=True, ipady=4)
         self._mk_btn(r_row, 'Browse .exe', self._browse_exe, small=True).pack(side='left', padx=(6, 0))
         self._mk_btn(r_row, 'Browse Folder', self._browse_runtime_dir, small=True).pack(side='left', padx=(6, 0))
@@ -344,13 +359,11 @@ class VeilSetupApp:
         self.engine_combo.bind('<<ComboboxSelected>>', self._on_engine_selected)
         self.btn_detect = self._mk_btn(e_row, 'Auto-Detect Running', lambda: self._detect_engines_async(initial=False), small=True)
         self.btn_detect.pack(side='left', padx=(8, 0))
-        self.engine_status = tk.Label(e_row, text='', bg=CARD, fg=MUTED, font=('Segoe UI', 9))
-        self.engine_status.pack(side='left', padx=(10, 0))
 
         tk.Label(g3, text='Server URL:', bg=CARD, fg=FG, font=('Segoe UI', 9)).grid(row=1, column=0, sticky='w', pady=3, padx=(0, 8))
         u_row = tk.Frame(g3, bg=CARD)
         u_row.grid(row=1, column=1, sticky='ew', pady=3)
-        self.upstream_entry = self._mk_entry(u_row, self.upstream_var, width=36)
+        self.upstream_entry = self._mk_entry(u_row, self.upstream_var, width=32)
         self.upstream_entry.pack(side='left', fill='x', expand=True, ipady=4)
         self.upstream_var.trace_add('write', lambda *_: self._check_loopback_warn())
         self.btn_fetch = self._mk_btn(u_row, 'Fetch Models', self._fetch_models_async, small=True)
@@ -363,9 +376,11 @@ class VeilSetupApp:
         tk.Label(g3, text='API Key:', bg=CARD, fg=FG, font=('Segoe UI', 9)).grid(row=3, column=0, sticky='w', pady=3, padx=(0, 8))
         k_row = tk.Frame(g3, bg=CARD)
         k_row.grid(row=3, column=1, sticky='ew', pady=3)
-        self.api_key_entry = self._mk_entry(k_row, self.api_key_var, width=28)
+        self.api_key_entry = self._mk_entry(k_row, self.api_key_var, width=22)
         self.api_key_entry.pack(side='left', ipady=3)
-        tk.Label(k_row, text='Leave as "local" for Basalt, Strata, LM Studio, Ollama, llama.cpp', bg=CARD, fg=MUTED, font=('Segoe UI', 8)).pack(side='left', padx=(8, 0))
+        tk.Label(k_row, text='Leave "local" for local servers; enter key for LAN/auth', bg=CARD, fg=MUTED, font=('Segoe UI', 8)).pack(side='left', padx=(8, 0))
+        self.engine_status = tk.Label(c3, text='', bg=CARD, fg=MUTED, font=('Segoe UI', 8), anchor='w')
+        self.engine_status.pack(fill='x', pady=(4, 0))
         self.remote_warn = tk.Label(c3, text='', bg=CARD, fg=WARN, font=('Segoe UI', 8), anchor='w')
 
         # Card 4: What to Include
@@ -491,7 +506,7 @@ class VeilSetupApp:
         log_frame.pack(fill='x', pady=(0, 8))
         self.log_text = tk.Text(
             log_frame,
-            height=6,
+            height=3,
             bg=FIELD,
             fg='#d4d4dc',
             relief='flat',
