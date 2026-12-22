@@ -42,16 +42,22 @@ if(VEIL_BROWSER_ENABLED&&typeof window!=='undefined'&&!window.__qBraveReview){
   if(!x)return;
   const box=panel=document.createElement('section');
   box.setAttribute('role','region');box.setAttribute('aria-label','Brave permission');
-  box.style.cssText='position:fixed;left:50%;transform:translateX(-50%);bottom:6vh;z-index:2147483647;width:min(590px,90vw);max-height:72vh;overflow:auto;box-sizing:border-box;border:1px solid #7365b2;background:#1b1c26;color:#f4f3ff;font:14px/1.45 system-ui;border-radius:16px;padding:18px;box-shadow:0 10px 42px #0008;text-align:left';
-  function add(tag,text,css=''){
-   const el=document.createElement(tag);el.textContent=text;el.style.cssText=css;box.append(el);return el;
+  box.style.cssText='position:fixed;left:50%;transform:translateX(-50%);bottom:24px;z-index:2147483647;width:min(560px,calc(100vw - 32px));max-height:70vh;overflow:auto;box-sizing:border-box;border:1px solid var(--border,#2f313a);background:var(--popover,var(--background,#18181b));color:var(--popover-foreground,var(--foreground,#fafafa));font:13.5px/1.45 var(--font-sans,system-ui,-apple-system,sans-serif);border-radius:12px;padding:16px 18px;box-shadow:0 12px 36px rgba(0,0,0,.42);text-align:left';
+  function add(tag,text,css='',parent=box){
+   const el=document.createElement(tag);el.textContent=text;el.style.cssText=css;parent.append(el);return el;
   }
-  add('div','Qwen Veil  /  Brave  ·  Shared browser session','color:#b4aaff;font-size:12px');
-  add('div',x.title,'font-size:17px;font-weight:600;margin:6px 0');
-  const pre=add('pre',x.details,'max-height:32vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;background:#11121a;padding:12px;border-radius:8px;font-size:13px;color:white');
-  const hint=add('div','','margin:6px 0;color:#c9c6de');
-  function button(label,choice,color){
-   const el=add('button',label,'cursor:pointer;padding:9px 14px;border:0;border-radius:9px;color:white;margin-right:9px;background:'+color);
+  const hdr=add('div','','display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px');
+  add('span','Brave Browser Permission','font-size:11.5px;font-weight:600;letter-spacing:.02em;text-transform:uppercase;color:var(--muted-foreground,#a1a1aa)',hdr);
+  add('span','Shared session','font-size:11px;font-weight:500;padding:2px 8px;border-radius:999px;background:var(--secondary,#27272a);color:var(--muted-foreground,#a1a1aa);border:1px solid var(--border,#2f313a)',hdr);
+  add('div',x.title,'font-size:14.5px;font-weight:600;color:var(--foreground,#fafafa);margin:2px 0 8px');
+  const pre=add('pre',x.details,'margin:0 0 10px;max-height:28vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;background:var(--secondary,#202024);border:1px solid var(--border,#2f313a);padding:10px 12px;border-radius:8px;font:12.5px/1.5 var(--font-mono,ui-monospace,Consolas,monospace);color:var(--foreground,#f4f4f5)');
+  const hint=add('div','','margin:0 0 12px;font-size:12px;color:var(--muted-foreground,#a1a1aa)');
+  const actions=add('div','','display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap');
+  function button(label,choice,primary){
+   const css=primary
+    ?'cursor:pointer;height:34px;padding:0 14px;border:1px solid transparent;border-radius:8px;font:500 12.5px var(--font-sans,system-ui,sans-serif);background:var(--primary,#f4f4f5);color:var(--primary-foreground,#18181b)'
+    :'cursor:pointer;height:34px;padding:0 14px;border:1px solid var(--border,#2f313a);border-radius:8px;font:500 12.5px var(--font-sans,system-ui,sans-serif);background:var(--background,transparent);color:var(--foreground,#fafafa)';
+   const el=add('button',label,css,actions);
    el.type='button';
    el.onclick=async e=>{
     if(!e.isTrusted||current!==x.id||el.disabled)return;
@@ -61,11 +67,12 @@ if(VEIL_BROWSER_ENABLED&&typeof window!=='undefined'&&!window.__qBraveReview){
    };
    return el;
   }
-  const no=button('Reject','deny','#813948'),ok=button(x.session?'Approve for session':'Approve once','allow','#6353bd');
+  const no=button('Reject','deny',false),ok=button(x.session?'Approve for session':'Approve once','allow',true);
   function refresh(){
    if(no.disabled)return;
    ok.disabled=pre.scrollTop+pre.clientHeight<pre.scrollHeight-2;
    ok.style.opacity=ok.disabled?'.45':'1';
+   ok.style.cursor=ok.disabled?'default':'pointer';
    hint.textContent=ok.disabled?'Scroll to the end to approve.':'Choose here or in the notification. The first decision counts.';
   }
   pre.onscroll=refresh;document.body.append(box);refresh();
