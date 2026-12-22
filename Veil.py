@@ -1,6 +1,6 @@
 from pathlib import Path
 from urllib.parse import urlsplit
-import os,sys,subprocess as sp,time,secrets,json,urllib.request as req,urllib.error,socket,threading
+import ipaddress,os,sys,subprocess as sp,time,secrets,json,urllib.request as req,urllib.error,socket,threading
 v=Path(__file__).resolve().parent
 features=json.loads((v/'features.json').read_text('utf8'))
 ui_path=v/'ui.json'
@@ -30,14 +30,22 @@ url=f'http://127.0.0.1:{port}'
 token=secrets.token_urlsafe(32)
 opener=req.build_opener(req.ProxyHandler({}))
 _up_host=(urlsplit(upstream).hostname or '').lower()
-upstream_opener=opener if _up_host in ('127.0.0.1','localhost','::1') else req.build_opener()
+def _is_direct_host(h):
+ if h in ('127.0.0.1','localhost','::1'):return True
+ try:
+  ip=ipaddress.ip_address(h)
+  return ip.is_loopback or ip.is_private or ip.is_link_local
+ except ValueError:return False
+_direct_up=_is_direct_host(_up_host)
+upstream_opener=opener if _direct_up else req.build_opener()
+_no_proxy=','.join(dict.fromkeys(['127.0.0.1','localhost']+([_up_host] if _direct_up and _up_host else [])))
 def request(path,data=None):
  headers={'Authorization':'Bearer '+token,'Origin':url,'Sec-Fetch-Site':'same-origin','X-Temporary-Chat':'1','Content-Type':'application/json'}
  with opener.open(req.Request(url+path,data=None if data is None else json.dumps(data).encode(),headers=headers),timeout=5) as resp:return resp.read()
 def start():
  with socket.socket() as sock:sock.bind(('127.0.0.1',port))
  env={k:v for k,v in os.environ.items() if not k.upper().startswith(('QWEN_','OPENAI_','ANTHROPIC_','GEMINI_','NODE_OPTIONS'))}
- env.update(VEIL_WINDOWS_HOME=str(Path.home()),USERPROFILE=str(profile),HOME=str(profile),APPDATA=str(profile/'AppData/Roaming'),LOCALAPPDATA=str(profile/'AppData/Local'),TEMP=str(profile/'AppData/Local/Temp'),TMP=str(profile/'AppData/Local/Temp'),QWEN_CODE_SYSTEM_SETTINGS_PATH=str(r/'Basalt-Ada/settings.json'),QWEN_CODE_SYSTEM_DEFAULTS_PATH=str(r/'Basalt-Ada/defaults.json'),QWEN_LOCAL_API_KEY=api_key,VEIL_UPSTREAM=upstream,QWEN_SERVER_TOKEN=token,QWEN_USAGE_STATISTICS_ENABLED='false',QWEN_TELEMETRY_ENABLED='false',BASALT_DESKTOP_DUAL_REVIEW='1',QWEN_DESKTOP_DISABLE_UPDATES='1',DO_NOT_TRACK='1',DISABLE_TELEMETRY='1',NO_PROXY='127.0.0.1,localhost')
+ env.update(VEIL_WINDOWS_HOME=str(Path.home()),USERPROFILE=str(profile),HOME=str(profile),APPDATA=str(profile/'AppData/Roaming'),LOCALAPPDATA=str(profile/'AppData/Local'),TEMP=str(profile/'AppData/Local/Temp'),TMP=str(profile/'AppData/Local/Temp'),QWEN_CODE_SYSTEM_SETTINGS_PATH=str(r/'Basalt-Ada/settings.json'),QWEN_CODE_SYSTEM_DEFAULTS_PATH=str(r/'Basalt-Ada/defaults.json'),QWEN_LOCAL_API_KEY=api_key,VEIL_UPSTREAM=upstream,QWEN_SERVER_TOKEN=token,QWEN_USAGE_STATISTICS_ENABLED='false',QWEN_TELEMETRY_ENABLED='false',BASALT_DESKTOP_DUAL_REVIEW='1',QWEN_DESKTOP_DISABLE_UPDATES='1',DO_NOT_TRACK='1',DISABLE_TELEMETRY='1',NO_PROXY=_no_proxy)
  env.update(VEIL_BROWSER=str(int('browser' in features)),VEIL_TEMP=str(int('temp' in features)))
  if 'alerts' not in features:env.pop('BASALT_DESKTOP_DUAL_REVIEW',None)
  env['PATH']=str(r/'DocumentTools/qwen-bin')+';'+env.get('PATH','')

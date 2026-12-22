@@ -5,6 +5,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import datetime
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -144,8 +145,19 @@ def is_loopback_url(url: str) -> bool:
         return False
 
 
+def is_private_lan_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or '').lower()
+        if host in ('127.0.0.1', 'localhost', '::1'):
+            return False
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_link_local
+    except Exception:
+        return False
+
+
 def _opener_for_url(url: str) -> urllib.request.OpenerDirector:
-    if is_loopback_url(url):
+    if is_loopback_url(url) or is_private_lan_url(url):
         return urllib.request.build_opener(urllib.request.ProxyHandler({}))
     return urllib.request.build_opener()
 

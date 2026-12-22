@@ -633,8 +633,15 @@ class VeilSetupApp:
 
     def _check_loopback_warn(self) -> None:
         raw = self.upstream_var.get().strip()
-        if raw and not setup_veil.is_loopback_url(raw if '://' in raw else 'http://' + raw):
-            self.remote_warn.configure(text='Note: Non-loopback URL detected — prompts will leave this device to that endpoint.')
+        if not raw:
+            self.remote_warn.pack_forget()
+            return
+        url = raw if '://' in raw else 'http://' + raw
+        if setup_veil.is_private_lan_url(url):
+            self.remote_warn.configure(text='LAN address detected — prompts stay on your local network (enter your LAN API key if required).', fg='#93c5fd')
+            self.remote_warn.pack(fill='x', pady=(4, 0))
+        elif not setup_veil.is_loopback_url(url):
+            self.remote_warn.configure(text='Note: External URL detected — prompts will leave your local network to that endpoint.', fg=WARN)
             self.remote_warn.pack(fill='x', pady=(4, 0))
         else:
             self.remote_warn.pack_forget()

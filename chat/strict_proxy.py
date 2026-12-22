@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import copy
 import http.server
+import ipaddress
 import json
 import os
 import re
@@ -506,9 +507,16 @@ class StrictProxyState:
         self.flag_file = flag_file
         self.fallback_keep_tools = fallback_keep_tools
         host = (urllib.parse.urlsplit(self.upstream).hostname or '').lower()
+        direct = host in ('127.0.0.1', 'localhost', '::1')
+        if not direct and host:
+            try:
+                ip = ipaddress.ip_address(host)
+                direct = ip.is_loopback or ip.is_private or ip.is_link_local
+            except ValueError:
+                pass
         self.opener = (
             urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            if host in ('127.0.0.1', 'localhost', '::1')
+            if direct
             else urllib.request.build_opener()
         )
         self.lock = threading.Lock()
