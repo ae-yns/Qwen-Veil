@@ -17,8 +17,10 @@
 *.rewound-*/
 *.backup-*/
 ui.json
+engine.json
 features.json
 .veil-install.json
+/dist/
 .venv/
 *.zip
 *.pem
