@@ -1083,6 +1083,7 @@ def build(
             )
             for mid in final_models
         ]
+        has_omni_ffmpeg = bool(shutil.which('ffmpeg') and shutil.which('ffprobe'))
         config(
             root / 'Basalt-Ada/settings.json',
             {
@@ -1095,7 +1096,7 @@ def build(
                 'privacy': dict(usageStatisticsEnabled=False),
                 'general': dict(enableAutoUpdate=False),
                 'tools': dict(approvalMode='default'),
-                'omni': dict(enabled=True),
+                'omni': dict(enabled=has_omni_ffmpeg),
             },
         )
         config(root / 'Basalt-Ada/defaults.json', {'$version': 4, 'model': dict(name=primary_model)})

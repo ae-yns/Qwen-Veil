@@ -1,6 +1,6 @@
 from pathlib import Path
 from urllib.parse import urlsplit
-import ctypes,ipaddress,os,re,sys,subprocess as sp,time,secrets,json,urllib.request as req,urllib.error,socket,threading
+import ctypes,ipaddress,os,re,shutil,sys,subprocess as sp,time,secrets,json,urllib.request as req,urllib.error,socket,threading
 from ctypes import wintypes
 v=Path(__file__).resolve().parent
 features=json.loads((v/'features.json').read_text('utf8'))
@@ -120,7 +120,15 @@ def _launch_native_desktop():
  proc=sp.Popen([str(desktop_exe)],cwd=str(v/'Workspace'),env=env,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
  _track_child(proc)
  return proc
+def _ensure_safe_omni_setting():
+ data=_read_basalt_settings()
+ if not data:return
+ want=bool((data.get('omni') or {}).get('enabled'))
+ if want and not (shutil.which('ffmpeg') and shutil.which('ffprobe')):
+  data.setdefault('omni',{})['enabled']=False
+  _write_json_atomic(basalt_settings_path,data)
 def _supervise_native():
+ _ensure_safe_omni_setting()
  if auto_sync_models:
   _sync_models_from_upstream(quiet=True)
  sproc=start_strict_proxy(reuse_existing=True)
@@ -395,6 +403,7 @@ def main():
   sp.Popen([py,'-B',str(Path(__file__).resolve()),'--supervise-native'],cwd=str(v),stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW|getattr(sp,'DETACHED_PROCESS',0))
   return
  print(f'Starting Qwen Veil (engine: {engine_name} @ {upstream})...',flush=True)
+ _ensure_safe_omni_setting()
  server_online=None
  if auto_sync_models:
   server_online,added=_sync_models_from_upstream(quiet=False)

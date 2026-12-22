@@ -550,7 +550,20 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
   const autoSyncModels = eng?.autoSyncModels !== false;
   const useStrict = process.env.VEIL_STRICT === '1' || providers.some((p) => /:18083(?:\/|$)/.test(String(p?.baseUrl || '')));
   const providerBaseUrl = useStrict ? 'http://127.0.0.1:18083/v1' : (upstreamOrigin + '/v1');
-  return { providers, omni: cfg?.omni || { enabled: true }, defaultApproval: cfg?.tools?.approvalMode || 'default', upstreamOrigin, apiKey, autoSyncModels, providerBaseUrl };
+  const fsSCheck = await import('node:fs');
+  const hasBin = (name) => {
+   const pathVal = process.env.PATH || process.env.Path || '';
+   const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
+   for (const dir of pathVal.split(pathQ.delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+     try { if (fsSCheck.statSync(pathQ.join(dir, name + ext)).isFile()) return true; } catch {}
+    }
+   }
+   return false;
+  };
+  const omniEnabled = Boolean(cfg?.omni?.enabled) && hasBin('ffmpeg') && hasBin('ffprobe');
+  return { providers, omni: { ...(cfg?.omni || {}), enabled: omniEnabled }, defaultApproval: cfg?.tools?.approvalMode || 'default', upstreamOrigin, apiKey, autoSyncModels, providerBaseUrl };
  };
 
  const mergeLiveModels = (basaltCfg, liveIds) => {
