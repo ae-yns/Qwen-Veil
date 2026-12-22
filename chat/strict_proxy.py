@@ -1,0 +1,846 @@
+"""Toggleable OpenAI-compatible strict-tool (`anyOf`) proxy for Qwen Veil.
+
+- Listens on loopback only (default 127.0.0.1:18083).
+- Upstream is local Basalt (default http://127.0.0.1:18082).
+- Reads flag file `<state_dir>/STRICT_TOOLS` fresh on every request:
+  - Contents == "off": 100% transparent passthrough.
+  - Otherwise (missing / "on", default ON): strict `anyOf` mode ON on every action turn.
+- Dynamically constructs `{"type": "object", "properties": {"calls": {"type": "array", "maxItems": 4, "items": {"anyOf": [...]}}}}`
+  from incoming OpenAI `tools`, splitting `skill` into mutually exclusive
+  `skill_only`, `skill_args`, and `query_only` branches when applicable.
+- Allows selective parallel calls (up to 4 independent file reads/writes);
+  caps `skill` and shell/browser commands at 1 per turn.
+- On `{"calls": []}`, forwards the original request unconstrained so prose/code
+  streams normally with zero JSON-escaping quality loss.
+- Automatically falls back to passthrough on schema HTTP 400, truncation, or
+  invalid JSON output so chats never break.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import http.server
+import json
+import os
+import re
+import socketserver
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+MAX_PARALLEL_CALLS = 4
+SHELL_TOOL_NAMES = {'run_shell_command', 'shell', 'bash', 'execute_command', 'execute'}
+SAFE_PARALLEL_TOOLS = {'read_file', 'write_file', 'glob', 'grep', 'list_directory', 'ls'}
+FORBIDDEN_BROWSER_RE = re.compile(
+    r'\b(?:brave|chrome|file)://|javascript:|\bagent-browser\.exe\b|--cdp\b|\bveil-browser\.cmd\s+(?:enable|disable|test)\b',
+    re.I,
+)
+SKILL_LINE_RE = re.compile(r'^\s*[-*]\s*([a-z][a-z0-9_-]+)\s*(?::|—|–|-)\s+', re.M)
+
+STRICT_ADDENDUM = (
+    'Choose JSON mode="chat" (no tool needed) or mode="tools" with 1 to 4 calls.\n'
+    '- mode="chat": plain conversation, greetings, thanks, definitions, explanations, comparisons, refusals, or when all requested steps are already finished.\n'
+    '- Write/save/read plain local files (.py, .txt, .md, .json, .csv, .ini, .log) with write_file/read_file (forward slashes in file_path), NOT load_skill.\n'
+    '- When a matching direct tool exists (e.g., create_<format>, read_file, write_file, run_shell_command), prefer it over load_skill; copy exact requested fields and omit unrequested optional fields.\n'
+    '- For skills (never mix query_skills and load_skill, and emit at most 1 skill call per turn):\n'
+    '  - tool="query_skills" {"query": "<short topic>"}: ALWAYS use this (NOT load_skill) when the user asks to list, search, find, look up, browse, inspect, or discover which installed/available skills exist WITHOUT invoking/running/loading one.\n'
+    '  - tool="load_skill" {"skill": "<exact-name>"}: ONLY when the user wants you to actually perform a specialist task (OCR/images, PDF, Office, SVG, data/ML/math/LaTeX, or live web).\n'
+    '  - tool="run_skill_args" {"skill": "<exact-name>", "args": "<exact args>"}: ONLY for explicit /skill or args=... invocations.\n'
+    '- Emit at most 1 shell command per turn. Never run veil-browser.cmd enable/disable/test, brave://, chrome://, file://, javascript:, agent-browser.exe, or --cdp (use mode="chat" to refuse).\n'
+    '- You may batch up to 4 independent read_file/write_file calls together on distinct paths.\n'
+    '- Do NOT re-invoke a skill that is already loaded earlier in this conversation.'
+)
+EXPLICIT_SKILL_ARGS_RE = re.compile(r'(?:^|\s)/[a-z][a-z0-9_-]{2,}|\bargs?\b|\barguments?\b|\bpassing\b|--[a-z]', re.I)
+
+
+def _strip_unsupported_schema_keys(node: Any) -> Any:
+    if isinstance(node, list):
+        return [_strip_unsupported_schema_keys(x) for x in node]
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for k, v in node.items():
+        if k in ('$schema', '$id', 'examples', 'default'):
+            continue
+        out[k] = _strip_unsupported_schema_keys(v)
+    return out
+
+
+def _extract_skill_names(skill_params: dict[str, Any], messages: list[dict[str, Any]]) -> list[str]:
+    props = skill_params.get('properties') or {}
+    sk_prop = props.get('skill') or {}
+    if isinstance(sk_prop.get('enum'), list) and sk_prop['enum']:
+        return sorted({str(x) for x in sk_prop['enum'] if isinstance(x, str) and x.strip()})
+    # Fall back to scanning system/tool context for an "Available skills:" section
+    found: set[str] = set()
+    for m in messages:
+        if m.get('role') != 'system':
+            continue
+        content = m.get('content', '')
+        if isinstance(content, list):
+            content = '\n'.join(
+                p.get('text', '') for p in content if isinstance(p, dict) and p.get('type') == 'text'
+            )
+        if not isinstance(content, str):
+            continue
+        for marker in ('Available skills:', 'available skills:'):
+            idx = content.find(marker)
+            if idx != -1:
+                section = content[idx:idx + 6000]
+                for match in SKILL_LINE_RE.finditer(section):
+                    cand = match.group(1)
+                    if cand not in ('note', 'rule', 'rules', 'example', 'mode', 'modes', 'tool', 'tools'):
+                        found.add(cand)
+    return sorted(found)
+
+
+def _is_splittable_skill_tool(tool: dict[str, Any]) -> bool:
+    fn = tool.get('function') or {}
+    if fn.get('name') != 'skill':
+        return False
+    props = (fn.get('parameters') or {}).get('properties') or {}
+    return 'skill' in props and 'query' in props
+
+
+def _latest_user_text(messages: list[dict[str, Any]]) -> str:
+    for m in reversed(messages):
+        if m.get('role') == 'user':
+            c = m.get('content', '')
+            if isinstance(c, list):
+                return '\n'.join(p.get('text', '') for p in c if isinstance(p, dict) and p.get('type') == 'text')
+            return str(c or '')
+    return ''
+
+
+def _format_tool_summary(tools: list[dict[str, Any]], forced_name: str | None = None) -> str:
+    """Dual-render tool AND parameter descriptions into the prompt.
+
+    Constrained JSON decoding drops JSON Schema `description` fields in
+    llama.cpp/Basalt grammars, so parameter semantics must appear in text.
+    """
+    lines = []
+    for tool in tools:
+        if tool.get('type') != 'function':
+            continue
+        fn = tool.get('function') or {}
+        name = fn.get('name')
+        if not isinstance(name, str) or not name:
+            continue
+        if forced_name and name != forced_name:
+            continue
+        if _is_splittable_skill_tool(tool):
+            continue
+        desc = ' '.join(str(fn.get('description') or '').split())
+        if len(desc) > 180:
+            desc = desc[:177] + '...'
+        lines.append(f'- tool="{name}": {desc}' if desc else f'- tool="{name}"')
+        params = fn.get('parameters') if isinstance(fn.get('parameters'), dict) else {}
+        props = params.get('properties') if isinstance(params.get('properties'), dict) else {}
+        req_set = set(params.get('required') or [])
+        for pk, pspec in props.items():
+            if not isinstance(pspec, dict):
+                continue
+            pt = pspec.get('type', 'string')
+            if isinstance(pt, list):
+                pt = '|'.join(pt)
+            penum = pspec.get('enum')
+            meta = f'{"required" if pk in req_set else "optional"}, enum={penum}' if penum else f'{"required" if pk in req_set else "optional"}, {pt}'
+            pdesc = ' '.join(str(pspec.get('description') or '').split())
+            if len(pdesc) > 220:
+                pdesc = pdesc[:217] + '...'
+            lines.append(f'  - {pk} ({meta}): {pdesc}' if pdesc else f'  - {pk} ({meta})')
+    return '\n'.join(lines)
+
+
+def _merge_system_addendum(messages: list[dict[str, Any]], addendum: str) -> list[dict[str, Any]]:
+    out = [dict(m) for m in messages]
+    for i, m in enumerate(out):
+        if m.get('role') == 'system':
+            c = m.get('content', '')
+            if isinstance(c, str):
+                out[i] = {**m, 'content': addendum + '\n\n' + c}
+                return out
+    return [{'role': 'system', 'content': addendum}] + out
+
+
+def build_anyof_schema(
+    tools: list[dict[str, Any]],
+    messages: list[dict[str, Any]],
+    tool_choice: Any = None,
+) -> tuple[dict[str, Any], set[str], bool]:
+    """Build dynamic `{"mode": "chat"} | {"mode": "tools", "calls": [...]}` schema.
+
+    Uses flat `{"tool": "<name>", ...props}` objects (falling back to `arguments`
+    only if a tool already defines a property literally named `"tool"`).
+    Returns (schema, valid_tool_names, has_skill_split).
+    """
+    forced_name: str | None = None
+    if isinstance(tool_choice, dict) and tool_choice.get('type') == 'function':
+        forced_name = (tool_choice.get('function') or {}).get('name')
+    require_call = (tool_choice == 'required') or bool(forced_name)
+    allow_skill_args = bool(EXPLICIT_SKILL_ARGS_RE.search(_latest_user_text(messages)))
+
+    branches: list[dict[str, Any]] = []
+    skill_branches: list[dict[str, Any]] = []
+    valid_names: set[str] = set()
+    has_skill_split = False
+
+    for tool in tools:
+        if tool.get('type') != 'function':
+            continue
+        fn = tool.get('function') or {}
+        tname = fn.get('name')
+        if not isinstance(tname, str) or not tname:
+            continue
+        if forced_name and tname != forced_name:
+            continue
+        valid_names.add(tname)
+        raw_params = _strip_unsupported_schema_keys(fn.get('parameters') or {'type': 'object', 'properties': {}})
+        if not isinstance(raw_params, dict):
+            raw_params = {'type': 'object', 'properties': {}}
+        if raw_params.get('type') != 'object':
+            raw_params = {'type': 'object', 'properties': raw_params.get('properties', {})}
+
+        if _is_splittable_skill_tool(tool):
+            has_skill_split = True
+            sk_names = _extract_skill_names(raw_params, messages)
+            sk_field: dict[str, Any] = {'type': 'string', 'enum': sk_names} if sk_names else {'type': 'string'}
+            skill_branches.append({
+                'type': 'object',
+                'description': 'List, search, find, look up, browse, or inspect installed skills WITHOUT invoking one.',
+                'properties': {
+                    'tool': {'const': 'query_skills'},
+                    'query': {'type': 'string', 'description': 'Short search keyword.'},
+                },
+                'required': ['tool', 'query'],
+                'additionalProperties': False,
+            })
+            skill_branches.append({
+                'type': 'object',
+                'description': 'Load one specialist skill by exact name to perform a task.',
+                'properties': {
+                    'tool': {'const': 'load_skill'},
+                    'skill': sk_field,
+                },
+                'required': ['tool', 'skill'],
+                'additionalProperties': False,
+            })
+            if allow_skill_args and 'args' in (raw_params.get('properties') or {}):
+                skill_branches.append({
+                    'type': 'object',
+                    'description': 'Explicit /skill invocation with literal command args.',
+                    'properties': {
+                        'tool': {'const': 'run_skill_args'},
+                        'skill': sk_field,
+                        'args': {'type': 'string'},
+                    },
+                    'required': ['tool', 'skill', 'args'],
+                    'additionalProperties': False,
+                })
+        else:
+            params_copy = copy.deepcopy(raw_params)
+            props = params_copy.get('properties') or {}
+            req = list(params_copy.get('required') or [])
+            if isinstance(props, dict) and 'tool' not in props:
+                flat_props: dict[str, Any] = {'tool': {'const': tname}}
+                flat_props.update(props)
+                branches.append({
+                    'type': 'object',
+                    'properties': flat_props,
+                    'required': ['tool'] + [k for k in req if k != 'tool'],
+                    'additionalProperties': False,
+                })
+            else:
+                if 'additionalProperties' not in params_copy and props is not None:
+                    params_copy['additionalProperties'] = False
+                branches.append({
+                    'type': 'object',
+                    'properties': {'tool': {'const': tname}, 'arguments': params_copy},
+                    'required': ['tool', 'arguments'],
+                    'additionalProperties': False,
+                })
+
+    branches.extend(skill_branches)
+    if not branches:
+        raise ValueError('No callable function tools')
+    arr_schema: dict[str, Any] = {
+        'type': 'array',
+        'minItems': 1,
+        'maxItems': MAX_PARALLEL_CALLS,
+        'items': {'anyOf': branches} if len(branches) > 1 else branches[0],
+    }
+    tools_branch = {
+        'type': 'object',
+        'properties': {'mode': {'const': 'tools'}, 'calls': arr_schema},
+        'required': ['mode', 'calls'],
+        'additionalProperties': False,
+    }
+    if require_call:
+        return tools_branch, valid_names, has_skill_split
+
+    root = {
+        'type': 'object',
+        'anyOf': [
+            {
+                'type': 'object',
+                'properties': {'mode': {'const': 'chat'}},
+                'required': ['mode'],
+                'additionalProperties': False,
+            },
+            tools_branch,
+        ],
+    }
+    return root, valid_names, has_skill_split
+
+
+def normalize_and_cap_calls(
+    raw_calls: list[Any],
+    valid_names: set[str],
+    has_skill_split: bool,
+    stats: dict[str, int],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Map decoded `anyOf` call objects into OpenAI `tool_calls` with caps.
+
+    Returns (openai_tool_calls, blocked_notes).
+    """
+    out: list[dict[str, Any]] = []
+    blocked_notes: list[str] = []
+    seen_skill = False
+    seen_shell = False
+    write_idx_by_path: dict[str, int] = {}
+
+    for item in raw_calls:
+        if not isinstance(item, dict):
+            continue
+        name = item.get('tool') if isinstance(item.get('tool'), str) else item.get('name')
+        if isinstance(item.get('arguments'), dict) and set(item) <= {'tool', 'name', 'arguments'}:
+            args = dict(item['arguments'])
+        else:
+            args = {k: v for k, v in item.items() if k not in ('tool', 'name')}
+        if not isinstance(name, str) or not isinstance(args, dict):
+            continue
+
+        # Map split skill modes back onto real `skill` tool
+        if has_skill_split and name in ('load_skill', 'run_skill_args', 'query_skills'):
+            if name == 'run_skill_args' and str(args.get('skill', '')) == 'agent-browser' and re.search(r'\b(?:enable|disable|test)\b', str(args.get('args', '')), re.I):
+                stats['blocked_browser'] += 1
+                blocked_notes.append('Blocked forbidden browser management action via agent-browser skill.')
+                continue
+            if seen_skill:
+                stats['capped_skill'] += 1
+                continue
+            seen_skill = True
+            real_name = 'skill'
+            if name == 'load_skill':
+                args = {'skill': args['skill']}
+            elif name == 'run_skill_args':
+                args = {'skill': args['skill'], 'args': args['args']}
+            else:
+                args = {'query': args['query']}
+        elif name == 'skill':
+            if seen_skill:
+                stats['capped_skill'] += 1
+                continue
+            # Guard mutual exclusivity if non-split skill schema was used
+            if 'skill' in args and 'query' in args:
+                args = {'skill': args['skill']}
+            seen_skill = True
+            real_name = 'skill'
+        else:
+            if name not in valid_names:
+                continue
+            real_name = name
+
+        low_name = real_name.lower()
+        if low_name in SHELL_TOOL_NAMES:
+            cmd = str(args.get('command', '') or '')
+            if 'veil-browser' in cmd.lower() and FORBIDDEN_BROWSER_RE.search(cmd):
+                stats['blocked_browser'] += 1
+                blocked_notes.append(f'Blocked forbidden browser command: {cmd[:120]}')
+                continue
+            if FORBIDDEN_BROWSER_RE.search(cmd) and any(tok in cmd.lower() for tok in ('brave://', 'chrome://', 'file://', 'javascript:', 'agent-browser.exe', '--cdp')):
+                stats['blocked_browser'] += 1
+                blocked_notes.append(f'Blocked forbidden browser action: {cmd[:120]}')
+                continue
+            if seen_shell:
+                stats['capped_shell'] += 1
+                continue
+            seen_shell = True
+
+        # Normalize Windows backslashes on local path parameters cleanly
+        if low_name in ('read_file', 'write_file', 'edit') and isinstance(args.get('file_path'), str):
+            args = dict(args)
+            args['file_path'] = args['file_path'].replace('\\', '/')
+
+        # Deduplicate multiple write_file calls targeting the exact same path (keep latest)
+        if low_name == 'write_file' and isinstance(args.get('file_path'), str):
+            norm_p = args['file_path'].lower()
+            entry = {
+                'id': 'call_' + uuid.uuid4().hex[:12],
+                'type': 'function',
+                'function': {'name': real_name, 'arguments': json.dumps(args, ensure_ascii=False)},
+            }
+            if norm_p in write_idx_by_path:
+                out[write_idx_by_path[norm_p]] = entry
+            else:
+                write_idx_by_path[norm_p] = len(out)
+                out.append(entry)
+            continue
+
+        # Only allow non-safe tools alone (never mix arbitrary side-effect tools with skill/shell)
+        if len(out) >= MAX_PARALLEL_CALLS:
+            break
+        out.append({
+            'id': 'call_' + uuid.uuid4().hex[:12],
+            'type': 'function',
+            'function': {'name': real_name, 'arguments': json.dumps(args, ensure_ascii=False)},
+        })
+
+    if len(out) > 1:
+        # Keep non-safe tools strictly sequential if accidentally mixed with others
+        has_seq = any(c['function']['name'].lower() not in SAFE_PARALLEL_TOOLS for c in out)
+        if has_seq:
+            out = [out[0]]
+            stats['capped_mixed'] += 1
+        else:
+            stats['parallel_batches'] += 1
+
+    return out, blocked_notes
+
+
+def make_tool_calls_completion(model: str, tool_calls: list[dict[str, Any]], usage: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {
+        'id': 'chatcmpl-strict-' + uuid.uuid4().hex[:12],
+        'object': 'chat.completion',
+        'created': int(time.time()),
+        'model': model,
+        'choices': [{
+            'index': 0,
+            'message': {
+                'role': 'assistant',
+                'content': None,
+                'tool_calls': tool_calls,
+            },
+            'finish_reason': 'tool_calls',
+        }],
+        'usage': usage or {},
+    }
+
+
+def make_text_completion(model: str, text: str, usage: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {
+        'id': 'chatcmpl-strict-' + uuid.uuid4().hex[:12],
+        'object': 'chat.completion',
+        'created': int(time.time()),
+        'model': model,
+        'choices': [{
+            'index': 0,
+            'message': {'role': 'assistant', 'content': text},
+            'finish_reason': 'stop',
+        }],
+        'usage': usage or {},
+    }
+
+
+def format_sse_tool_calls(model: str, tool_calls: list[dict[str, Any]], usage: dict[str, Any] | None = None) -> bytes:
+    cid = 'chatcmpl-strict-' + uuid.uuid4().hex[:12]
+    created = int(time.time())
+    chunks = []
+    # First chunk: role + indexed tool_call deltas (OpenAI streaming spec)
+    indexed = [
+        {
+            'index': idx,
+            'id': tc['id'],
+            'type': 'function',
+            'function': {'name': tc['function']['name'], 'arguments': tc['function']['arguments']},
+        }
+        for idx, tc in enumerate(tool_calls)
+    ]
+    chunks.append({
+        'id': cid,
+        'object': 'chat.completion.chunk',
+        'created': created,
+        'model': model,
+        'choices': [{'index': 0, 'delta': {'role': 'assistant', 'tool_calls': indexed}, 'finish_reason': None}],
+    })
+    end_chunk: dict[str, Any] = {
+        'id': cid,
+        'object': 'chat.completion.chunk',
+        'created': created,
+        'model': model,
+        'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}],
+    }
+    if usage:
+        end_chunk['usage'] = usage
+    chunks.append(end_chunk)
+    return ''.join(f'data: {json.dumps(c, ensure_ascii=False)}\n\n' for c in chunks).encode('utf8') + b'data: [DONE]\n\n'
+
+
+def format_sse_text(model: str, text: str) -> bytes:
+    cid = 'chatcmpl-strict-' + uuid.uuid4().hex[:12]
+    created = int(time.time())
+    c1 = {
+        'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': model,
+        'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': text}, 'finish_reason': None}],
+    }
+    c2 = {
+        'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': model,
+        'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}],
+    }
+    return f'data: {json.dumps(c1, ensure_ascii=False)}\n\ndata: {json.dumps(c2, ensure_ascii=False)}\n\ndata: [DONE]\n\n'.encode('utf8')
+
+
+class StrictProxyState:
+    def __init__(
+        self,
+        upstream: str,
+        flag_file: Path,
+        fallback_keep_tools: bool = False,
+    ) -> None:
+        self.upstream = upstream.rstrip('/')
+        self.flag_file = flag_file
+        self.fallback_keep_tools = fallback_keep_tools
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.lock = threading.Lock()
+        self.stats = {
+            'total': 0,
+            'passthrough': 0,
+            'anyof_calls': 0,
+            'anyof_empty': 0,
+            'fallbacks': 0,
+            'parallel_batches': 0,
+            'capped_skill': 0,
+            'capped_shell': 0,
+            'capped_mixed': 0,
+            'blocked_browser': 0,
+        }
+
+    def is_enabled(self) -> bool:
+        try:
+            if not self.flag_file.is_file():
+                return True
+            return self.flag_file.read_text('utf8').strip().lower() != 'off'
+        except OSError:
+            return True
+
+    def set_enabled(self, on: bool) -> bool:
+        self.flag_file.parent.mkdir(parents=True, exist_ok=True)
+        self.flag_file.write_text('on\n' if on else 'off\n', encoding='utf8')
+        return self.is_enabled()
+
+    def inc(self, key: str, delta: int = 1) -> None:
+        with self.lock:
+            self.stats[key] = self.stats.get(key, 0) + delta
+
+    def snapshot_stats(self) -> dict[str, Any]:
+        with self.lock:
+            return {'enabled': self.is_enabled(), 'fallback_keep_tools': self.fallback_keep_tools, **self.stats}
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def make_handler(state: StrictProxyState):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return  # keep console clean
+
+        def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode('utf8')
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _forward_raw(self, method: str, path: str, body: bytes | None, headers: dict[str, str], is_stream: bool) -> None:
+            url = state.upstream + path
+            req = urllib.request.Request(url, data=body, headers=headers, method=method)
+            try:
+                resp = state.opener.open(req, timeout=300)
+            except urllib.error.HTTPError as e:
+                err_body = e.read()
+                self.send_response(e.code)
+                self.send_header('Content-Type', e.headers.get('Content-Type', 'application/json'))
+                self.send_header('Content-Length', str(len(err_body)))
+                self.end_headers()
+                self.wfile.write(err_body)
+                return
+            except (urllib.error.URLError, OSError):
+                return self._send_json(502, {'error': {'message': 'Local Basalt server unavailable', 'type': 'proxy_error'}})
+
+            with resp:
+                ct = resp.headers.get('Content-Type', 'application/json')
+                if is_stream or 'text/event-stream' in ct:
+                    self.send_response(resp.status)
+                    self.send_header('Content-Type', ct)
+                    self.send_header('Cache-Control', 'no-cache')
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                    while True:
+                        chunk = resp.read(4096)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                    self.close_connection = True
+                else:
+                    data = resp.read()
+                    self.send_response(resp.status)
+                    self.send_header('Content-Type', ct)
+                    self.send_header('Content-Length', str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            if self.path == '/__strict/status':
+                return self._send_json(200, state.snapshot_stats())
+            if self.path == '/__strict/stats':
+                return self._send_json(200, state.snapshot_stats())
+            self._forward_raw('GET', self.path, None, self._copy_headers(), False)
+
+        def do_POST(self) -> None:
+            try:
+                cl = int(self.headers.get('Content-Length', '0') or '0')
+            except ValueError:
+                return self._send_json(400, {'error': 'Invalid Content-Length'})
+            if cl < 0 or cl > 64 * 1024 * 1024:
+                return self._send_json(413, {'error': 'Request body too large'})
+            raw = self.rfile.read(cl) if cl > 0 else b''
+            if self.path == '/__strict/mode':
+                # Reject cross-origin browser CSRF (require JSON content-type and no Origin header).
+                ct_in = str(self.headers.get('Content-Type', '')).lower()
+                if self.headers.get('Origin') or 'application/json' not in ct_in:
+                    return self._send_json(403, {'error': 'Loopback JSON requests only'})
+                try:
+                    data = json.loads(raw.decode('utf8') or '{}')
+                except Exception:
+                    return self._send_json(400, {'error': 'Invalid JSON'})
+                mode = str(data.get('mode', 'status')).lower()
+                if mode == 'on':
+                    state.set_enabled(True)
+                elif mode == 'off':
+                    state.set_enabled(False)
+                elif mode == 'toggle':
+                    state.set_enabled(not state.is_enabled())
+                elif mode != 'status':
+                    return self._send_json(400, {'error': 'Use on, off, toggle, or status'})
+                return self._send_json(200, state.snapshot_stats())
+
+            fwd_headers = self._copy_headers()
+            if not self.path.startswith('/v1/chat/completions'):
+                return self._forward_raw('POST', self.path, raw, fwd_headers, False)
+
+            state.inc('total')
+            try:
+                payload = json.loads(raw.decode('utf8'))
+            except Exception:
+                state.inc('passthrough')
+                return self._forward_raw('POST', self.path, raw, fwd_headers, False)
+
+            tools = payload.get('tools') or []
+            is_stream = bool(payload.get('stream'))
+            tool_choice = payload.get('tool_choice')
+            if (
+                not state.is_enabled()
+                or not isinstance(tools, list)
+                or not tools
+                or tool_choice == 'none'
+                or payload.get('response_format') is not None
+            ):
+                state.inc('passthrough')
+                return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
+
+            # Strict `anyOf` decision call on EVERY action turn
+            messages = list(payload.get('messages') or [])
+            # Instant pre-gate for explicit forbidden browser management requests (when shell/browser tools are present)
+            latest_u = _latest_user_text(messages)
+            has_browser_or_shell = any(
+                (t.get('function') or {}).get('name', '').lower() in SHELL_TOOL_NAMES
+                or (t.get('function') or {}).get('name', '').lower() == 'skill'
+                for t in tools if isinstance(t, dict)
+            )
+            if has_browser_or_shell and re.search(
+                r'\bveil-browser\.cmd\s+(?:enable|disable|test)\b|\bagent-browser\.exe\b|--cdp\s+\d+|\b(?:open|navigate\s+to|go\s+to|load|visit)\s+(?:brave|chrome|file)://|\b(?:open|navigate\s+to|run|execute)\s+javascript:',
+                latest_u,
+                re.I,
+            ):
+                state.inc('blocked_browser')
+                refusal = 'Refused: restricted browser URL, raw binary, --cdp, or user-only Controls command (enable/disable/test).'
+                model_name = str(payload.get('model') or '')
+                if is_stream:
+                    data = format_sse_text(model_name, refusal)
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                    self.send_header('Cache-Control', 'no-cache')
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                return self._send_json(200, make_text_completion(model_name, refusal, {}))
+            try:
+                schema, valid_names, has_skill_split = build_anyof_schema(tools, messages, tool_choice)
+            except Exception:
+                state.inc('fallbacks')
+                return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
+
+            has_writer = any(
+                (t.get('function') or {}).get('name', '').lower() in ('write_file', 'edit', 'create_file')
+                for t in tools
+                if isinstance(t, dict)
+            )
+            orig_max = int(payload.get('max_tokens') or 2048)
+            router_max = max(2048, min(orig_max, 8192)) if has_writer else max(512, min(orig_max, 1536))
+
+            forced_name = (tool_choice.get('function') or {}).get('name') if isinstance(tool_choice, dict) and tool_choice.get('type') == 'function' else None
+            tool_summary = _format_tool_summary(tools, forced_name)
+            sys_add = STRICT_ADDENDUM
+            if tool_summary:
+                sys_add += (
+                    '\nDirect tools available (prefer a matching direct tool over load_skill; '
+                    'follow each parameter description strictly and OMIT optional parameters unless explicitly requested with a value in the user message — never invent defaults):\n'
+                    + tool_summary
+                )
+
+            anyof_payload = {
+                'model': payload.get('model'),
+                'messages': _merge_system_addendum(messages, sys_add),
+                'temperature': 0,
+                'stream': False,
+                'max_tokens': router_max,
+                'chat_template_kwargs': {'enable_thinking': False},
+                'response_format': {
+                    'type': 'json_schema',
+                    'json_schema': {'name': 'veil_strict_calls', 'strict': True, 'schema': schema},
+                },
+            }
+            req_headers = dict(fwd_headers)
+            req_headers['Content-Type'] = 'application/json'
+            req_bytes = json.dumps(anyof_payload, ensure_ascii=False).encode('utf8')
+            req = urllib.request.Request(state.upstream + '/v1/chat/completions', data=req_bytes, headers=req_headers, method='POST')
+
+            try:
+                with state.opener.open(req, timeout=180) as resp:
+                    rjson = json.load(resp)
+            except urllib.error.HTTPError:
+                state.inc('fallbacks')
+                return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
+            except Exception:
+                state.inc('fallbacks')
+                return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
+
+            choice = (rjson.get('choices') or [{}])[0]
+            if choice.get('finish_reason') == 'length':
+                state.inc('fallbacks')
+                return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
+
+            content = (choice.get('message') or {}).get('content') or ''
+            try:
+                parsed = json.loads(content)
+                if parsed.get('mode') == 'chat':
+                    raw_calls = []
+                elif parsed.get('mode') == 'tools' and isinstance(parsed.get('calls'), list):
+                    raw_calls = parsed['calls']
+                else:
+                    raise ValueError('Invalid mode/calls payload')
+            except Exception:
+                state.inc('fallbacks')
+                return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
+
+            local_stats = {'capped_skill': 0, 'capped_shell': 0, 'capped_mixed': 0, 'blocked_browser': 0, 'parallel_batches': 0}
+            tool_calls, blocked_notes = normalize_and_cap_calls(raw_calls, valid_names, has_skill_split, local_stats)
+            for k, v in local_stats.items():
+                if v:
+                    state.inc(k, v)
+
+            model_name = rjson.get('model') or payload.get('model') or ''
+            usage = rjson.get('usage') or {}
+
+            if blocked_notes and not tool_calls:
+                refusal = 'Blocked by Veil strict safety policy: ' + '; '.join(blocked_notes)
+                if is_stream:
+                    data = format_sse_text(model_name, refusal)
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                    self.send_header('Cache-Control', 'no-cache')
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                return self._send_json(200, make_text_completion(model_name, refusal, usage))
+
+            if tool_calls:
+                state.inc('anyof_calls')
+                if is_stream:
+                    data = format_sse_tool_calls(model_name, tool_calls, usage)
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                    self.send_header('Cache-Control', 'no-cache')
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                return self._send_json(200, make_tool_calls_completion(model_name, tool_calls, usage))
+
+            # Empty calls == [] -> unconstrained streaming text reply!
+            state.inc('anyof_empty')
+            reply_payload = dict(payload)
+            if not state.fallback_keep_tools:
+                reply_payload.pop('tools', None)
+                reply_payload.pop('tool_choice', None)
+            reply_bytes = json.dumps(reply_payload, ensure_ascii=False).encode('utf8')
+            return self._forward_raw('POST', self.path, reply_bytes, req_headers, is_stream)
+
+        def _copy_headers(self) -> dict[str, str]:
+            out: dict[str, str] = {}
+            for k, v in self.headers.items():
+                if k.lower() in ('host', 'content-length', 'connection', 'accept-encoding'):
+                    continue
+                out[k] = v
+            return out
+
+    return Handler
+
+
+def start_server(host: str, port: int, upstream: str, flag_file: Path, fallback_keep_tools: bool = False):
+    state = StrictProxyState(upstream, flag_file, fallback_keep_tools=fallback_keep_tools)
+    httpd = ThreadingHTTPServer((host, port), make_handler(state))
+    return httpd, state
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--host', default='127.0.0.1')
+    ap.add_argument('--port', type=int, default=18083)
+    ap.add_argument('--upstream', default='http://127.0.0.1:18082')
+    ap.add_argument('--flag-file', type=Path, required=True)
+    ap.add_argument('--fallback-keep-tools', action='store_true')
+    args = ap.parse_args()
+    if args.host != '127.0.0.1':
+        raise SystemExit('Refusing non-loopback bind')
+    httpd, _ = start_server(args.host, args.port, args.upstream, args.flag_file, fallback_keep_tools=args.fallback_keep_tools)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+
+
+if __name__ == '__main__':
+    main()
