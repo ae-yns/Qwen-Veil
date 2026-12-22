@@ -19,6 +19,7 @@ CONTENT_MARKERS = {
     'acpAgent': ['isExitPlanMode', 'DAEMON_PERMISSION_CANCEL_REASON_META_KEY'],
     'chunk-attachments': ['extractPartsFromUserMessage', 'normalizePartList', 'initialPartList'],
     'chunk-permissions': ['this.mediator.request(', 'permissionTimeoutMs'],
+    'chunk-hooks': ['SURVIVING_HOOK_SUPERVISOR_SOURCE', 'QWEN_HOOK_COMMAND_ENV'],
     'web-shell-js': ['listStandaloneSessionsPage', 'dropdownWrapperCompact', 'newTaskNav'],
     'web-shell-html': ['<title>', 'index'],
     'server': ['createServeApp', 'createMutationGate', 'attachment-uploads'],
@@ -128,8 +129,18 @@ def _run_with_runtime(runtime: Path, args: argparse.Namespace) -> int:
         cmd += ['--ui-browser', args.ui_browser]
     if args.no_offline_ui_lock:
         cmd.append('--no-offline-ui-lock')
+    if args.engine:
+        cmd += ['--engine', args.engine]
+    if args.upstream:
+        cmd += ['--upstream', args.upstream]
+    if args.api_key:
+        cmd += ['--api-key', args.api_key]
     if args.model:
         cmd += ['--model', args.model]
+    if args.shortcut:
+        cmd.append('--shortcut')
+    if args.allow_missing_brave:
+        cmd.append('--allow-missing-brave')
     if args.preset:
         cmd += ['--preset', args.preset]
     elif args.components:
@@ -146,11 +157,16 @@ def main() -> None:
     ap.add_argument('--runtime', type=Path, help='Clean Qwen Code Desktop runtime directory OR NSIS .exe installer')
     ap.add_argument('--installer', type=Path, help='Alias for passing a Qwen-Code-Desktop_*_x64-setup.exe installer')
     ap.add_argument('--dest', type=Path, default=base / 'Qwen Veil')
-    ap.add_argument('--model', help='Local Basalt vision model ID')
+    ap.add_argument('--engine', choices=list(setup_veil.ENGINE_PRESETS), help='Inference engine preset')
+    ap.add_argument('--upstream', help='OpenAI-compatible server base URL')
+    ap.add_argument('--api-key', help='Optional API key (defaults to "local")')
+    ap.add_argument('--model', help='Model ID served by your engine')
     ap.add_argument('--update', action='store_true', help='Stage in temp dir and atomically replace existing Veil install')
     ap.add_argument('--no-keep-backup', action='store_true', help='Remove timestamped backup after verified swap')
     ap.add_argument('--ui-browser', choices=['auto', 'brave', 'edge'], help='UI host browser (default: auto = Brave if installed, else Edge)')
     ap.add_argument('--no-offline-ui-lock', action='store_true', help='Disable the default non-loopback network/DNS block on the UI window')
+    ap.add_argument('--shortcut', action='store_true', help='Create a Desktop shortcut (Qwen Veil.lnk)')
+    ap.add_argument('--allow-missing-brave', action='store_true', help='Proceed even if Brave browser is not detected')
     ap.add_argument('--preset', choices=list(setup_veil.PRESETS))
     ap.add_argument('--components', help='Comma-separated custom components')
     args = ap.parse_args()

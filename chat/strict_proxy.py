@@ -1,7 +1,7 @@
 """Toggleable OpenAI-compatible strict-tool (`anyOf`) proxy for Qwen Veil.
 
 - Listens on loopback only (default 127.0.0.1:18083).
-- Upstream is local Basalt (default http://127.0.0.1:18082).
+- Upstream is any OpenAI-compatible model server (configured via --upstream; default http://127.0.0.1:18082).
 - Reads flag file `<state_dir>/STRICT_TOOLS` fresh on every request:
   - Contents == "off": 100% transparent passthrough.
   - Otherwise (missing / "on", default ON): strict `anyOf` mode ON on every action turn.
@@ -27,6 +27,7 @@ import socketserver
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -504,7 +505,12 @@ class StrictProxyState:
         self.upstream = upstream.rstrip('/')
         self.flag_file = flag_file
         self.fallback_keep_tools = fallback_keep_tools
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        host = (urllib.parse.urlsplit(self.upstream).hostname or '').lower()
+        self.opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            if host in ('127.0.0.1', 'localhost', '::1')
+            else urllib.request.build_opener()
+        )
         self.lock = threading.Lock()
         self.stats = {
             'total': 0,
@@ -576,7 +582,7 @@ def make_handler(state: StrictProxyState):
                 self.wfile.write(err_body)
                 return
             except (urllib.error.URLError, OSError):
-                return self._send_json(502, {'error': {'message': 'Local Basalt server unavailable', 'type': 'proxy_error'}})
+                return self._send_json(502, {'error': {'message': 'Upstream model server unavailable', 'type': 'proxy_error'}})
 
             with resp:
                 ct = resp.headers.get('Content-Type', 'application/json')
@@ -727,15 +733,26 @@ def make_handler(state: StrictProxyState):
             }
             req_headers = dict(fwd_headers)
             req_headers['Content-Type'] = 'application/json'
-            req_bytes = json.dumps(anyof_payload, ensure_ascii=False).encode('utf8')
-            req = urllib.request.Request(state.upstream + '/v1/chat/completions', data=req_bytes, headers=req_headers, method='POST')
+
+            def _call_anyof(body_dict: dict[str, Any]) -> dict[str, Any]:
+                data_bytes = json.dumps(body_dict, ensure_ascii=False).encode('utf8')
+                r = urllib.request.Request(state.upstream + '/v1/chat/completions', data=data_bytes, headers=req_headers, method='POST')
+                with state.opener.open(r, timeout=180) as resp:
+                    return json.load(resp)
 
             try:
-                with state.opener.open(req, timeout=180) as resp:
-                    rjson = json.load(resp)
-            except urllib.error.HTTPError:
-                state.inc('fallbacks')
-                return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
+                rjson = _call_anyof(anyof_payload)
+            except urllib.error.HTTPError as e:
+                if e.code in (400, 422) and 'chat_template_kwargs' in anyof_payload:
+                    retry_payload = {k: v for k, v in anyof_payload.items() if k != 'chat_template_kwargs'}
+                    try:
+                        rjson = _call_anyof(retry_payload)
+                    except Exception:
+                        state.inc('fallbacks')
+                        return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
+                else:
+                    state.inc('fallbacks')
+                    return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
             except Exception:
                 state.inc('fallbacks')
                 return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)

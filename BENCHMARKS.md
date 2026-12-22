@@ -75,4 +75,4 @@ Suites (`EXP_` = isolated experiment suite):
 - Clean disposable `0.30.9` Veil installs (all 4 presets + custom combinations), atomic `--update` from the NSIS `.exe` (extracted via 7-Zip without running the installer), simulated staging-failure rollback, `components.py`, `downloads.py`, `Veil.py --check`, and visual rendering of `Strict: ON`, Brave controls, and Temporary Chat on `0.30.9` all passed (`4231/4231` stock files). Standalone offline-locked Brave `Window-UI` launch testing and live click-through of Temporary Chat Markdown rendering, `window.__qtcOpenSaved`, and No-tools file attachments on `0.30.9` remain pending.
 - `duck_search.py` flaked once live (`Brave could not confirm DuckDuckGo`) without an automatic retry.
 - `B05_pdf` was not re-run after adding the multi-page rotation tip.
-- The 7 patch specs in `patches/` are now pinned to `Qwen Code Desktop 0.30.9` (commit `07cb75e1f5f832789a375628bdbe96a836738a66`).
+- The 8 patch specs in `patches/` are now pinned to `Qwen Code Desktop 0.30.9` (commit `07cb75e1f5f832789a375628bdbe96a836738a66`).

@@ -1,0 +1,23 @@
+{
+  "path": "lib/chunks/chunk-2YUZS2JD.js",
+  "edits": [
+    {
+      "offset": 56710,
+      "count": 47,
+      "feature": "alerts",
+      "text": "  stdio: ['inherit', 'inherit', 'inherit'],\n  windowsHide: true,\n});"
+    },
+    {
+      "offset": 78927,
+      "count": 49,
+      "feature": "alerts",
+      "text": "    detached: process.platform !== 'win32',\n    windowsHide: true,\n  });"
+    },
+    {
+      "offset": 102931,
+      "count": 70,
+      "feature": "alerts",
+      "text": "stdio:[\"ignore\",\"ignore\",\"ignore\",\"pipe\"],shell:false,detached:true,windowsHide:true});"
+    }
+  ]
+}

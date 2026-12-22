@@ -41,4 +41,12 @@ for arg in sys.argv[1:]:
         ui_cfg=json.loads(ui_path.read_text('utf8'))
         assert ui_cfg.get('browser') in ('auto','brave','edge')
         assert isinstance(ui_cfg.get('offlineLock'),bool)
+    eng_path=dst/'engine.json'
+    if eng_path.is_file():
+        eng_cfg=json.loads(eng_path.read_text('utf8'))
+        assert isinstance(eng_cfg.get('engine'),str) and eng_cfg['engine']
+        assert str(eng_cfg.get('upstream','')).startswith(('http://','https://'))
+        if not (temp or browser):
+            bset=json.loads((dst/'Profile/Qwen4-Local/Basalt-Ada/settings.json').read_text('utf8'))
+            assert bset['modelProviders']['openai'][0]['baseUrl']==eng_cfg['upstream'].rstrip('/')+'/v1'
     print('PASS',dst.name)

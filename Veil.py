@@ -1,5 +1,6 @@
 from pathlib import Path
-import os,sys,subprocess as sp,time,secrets,json,urllib.request as req,urllib.error, socket,threading
+from urllib.parse import urlsplit
+import os,sys,subprocess as sp,time,secrets,json,urllib.request as req,urllib.error,socket,threading
 v=Path(__file__).resolve().parent
 features=json.loads((v/'features.json').read_text('utf8'))
 ui_path=v/'ui.json'
@@ -7,8 +8,17 @@ try:ui_cfg=json.loads(ui_path.read_text('utf8')) if ui_path.is_file() else {}
 except (OSError,ValueError):ui_cfg={}
 ui_pref=str(ui_cfg.get('browser','auto')).lower()
 offline_lock=bool(ui_cfg.get('offlineLock',True))
+engine_path=v/'engine.json'
+try:engine_cfg=json.loads(engine_path.read_text('utf8')) if engine_path.is_file() else {}
+except (OSError,ValueError):engine_cfg={}
+engine_name=str(engine_cfg.get('engine','basalt-ada') or 'basalt-ada')
+upstream=str(engine_cfg.get('upstream','http://127.0.0.1:18082') or 'http://127.0.0.1:18082').rstrip('/')
+if upstream.endswith('/v1'):upstream=upstream[:-3]
 profile=v/'Profile'
 r=profile/'Qwen4-Local'
+try:_bset=json.loads((r/'Basalt-Ada/settings.json').read_text('utf8'))
+except (OSError,ValueError):_bset={}
+api_key=str((_bset.get('env') or {}).get('QWEN_LOCAL_API_KEY') or 'local')
 runtime=v/'App/qwen-code'
 py=r/'venv/Scripts/python.exe'
 bridge=profile/'.qwen/qwen-review-v4.py'
@@ -19,13 +29,15 @@ strict_script=r/'strict_proxy.py'
 url=f'http://127.0.0.1:{port}'
 token=secrets.token_urlsafe(32)
 opener=req.build_opener(req.ProxyHandler({}))
+_up_host=(urlsplit(upstream).hostname or '').lower()
+upstream_opener=opener if _up_host in ('127.0.0.1','localhost','::1') else req.build_opener()
 def request(path,data=None):
  headers={'Authorization':'Bearer '+token,'Origin':url,'Sec-Fetch-Site':'same-origin','X-Temporary-Chat':'1','Content-Type':'application/json'}
  with opener.open(req.Request(url+path,data=None if data is None else json.dumps(data).encode(),headers=headers),timeout=5) as resp:return resp.read()
 def start():
  with socket.socket() as sock:sock.bind(('127.0.0.1',port))
  env={k:v for k,v in os.environ.items() if not k.upper().startswith(('QWEN_','OPENAI_','ANTHROPIC_','GEMINI_','NODE_OPTIONS'))}
- env.update(VEIL_WINDOWS_HOME=str(Path.home()),USERPROFILE=str(profile),HOME=str(profile),APPDATA=str(profile/'AppData/Roaming'),LOCALAPPDATA=str(profile/'AppData/Local'),TEMP=str(profile/'AppData/Local/Temp'),TMP=str(profile/'AppData/Local/Temp'),QWEN_CODE_SYSTEM_SETTINGS_PATH=str(r/'Basalt-Ada/settings.json'),QWEN_CODE_SYSTEM_DEFAULTS_PATH=str(r/'Basalt-Ada/defaults.json'),QWEN_LOCAL_API_KEY='local',QWEN_SERVER_TOKEN=token,QWEN_USAGE_STATISTICS_ENABLED='false',QWEN_TELEMETRY_ENABLED='false',BASALT_DESKTOP_DUAL_REVIEW='1',QWEN_DESKTOP_DISABLE_UPDATES='1',DO_NOT_TRACK='1',DISABLE_TELEMETRY='1',NO_PROXY='127.0.0.1,localhost')
+ env.update(VEIL_WINDOWS_HOME=str(Path.home()),USERPROFILE=str(profile),HOME=str(profile),APPDATA=str(profile/'AppData/Roaming'),LOCALAPPDATA=str(profile/'AppData/Local'),TEMP=str(profile/'AppData/Local/Temp'),TMP=str(profile/'AppData/Local/Temp'),QWEN_CODE_SYSTEM_SETTINGS_PATH=str(r/'Basalt-Ada/settings.json'),QWEN_CODE_SYSTEM_DEFAULTS_PATH=str(r/'Basalt-Ada/defaults.json'),QWEN_LOCAL_API_KEY=api_key,VEIL_UPSTREAM=upstream,QWEN_SERVER_TOKEN=token,QWEN_USAGE_STATISTICS_ENABLED='false',QWEN_TELEMETRY_ENABLED='false',BASALT_DESKTOP_DUAL_REVIEW='1',QWEN_DESKTOP_DISABLE_UPDATES='1',DO_NOT_TRACK='1',DISABLE_TELEMETRY='1',NO_PROXY='127.0.0.1,localhost')
  env.update(VEIL_BROWSER=str(int('browser' in features)),VEIL_TEMP=str(int('temp' in features)))
  if 'alerts' not in features:env.pop('BASALT_DESKTOP_DUAL_REVIEW',None)
  env['PATH']=str(r/'DocumentTools/qwen-bin')+';'+env.get('PATH','')
@@ -133,7 +145,7 @@ def show():
  sp.Popen([str(exe),*_ui_flags(kind,ui_dir)],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
 def start_strict_proxy():
  if not strict_script.is_file():return None
- proc=sp.Popen([py,'-B',str(strict_script),'--host','127.0.0.1','--port',str(strict_port),'--upstream','http://127.0.0.1:18082','--flag-file',str(strict_flag)],stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW)
+ proc=sp.Popen([py,'-B',str(strict_script),'--host','127.0.0.1','--port',str(strict_port),'--upstream',upstream,'--flag-file',str(strict_flag)],stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW)
  for _ in range(40):
   if proc.poll()!=None:raise RuntimeError('Strict tools proxy stopped during startup.')
   try:
@@ -142,15 +154,23 @@ def start_strict_proxy():
   except OSError:time.sleep(.1)
  proc.terminate()
  raise RuntimeError('Strict tools proxy did not start.')
+def _upstream_online():
+ hdrs={'Authorization':'Bearer '+api_key} if api_key else {}
+ for ep in ('/v1/models','/health'):
+  try:
+   with upstream_opener.open(req.Request(upstream+ep,headers=hdrs),timeout=2):return True
+  except urllib.error.HTTPError as e:
+   if e.code in (200,401,403):return True
+  except OSError:pass
+ return False
 def main():
- print('Starting Qwen Veil...',flush=True)
+ print(f'Starting Qwen Veil (engine: {engine_name} @ {upstream})...',flush=True)
  sproc=start_strict_proxy()
  proc=start()
  try:
   if '--check' in sys.argv:return check()
   print('Keep this window open while using Veil.')
-  try:opener.open('http://127.0.0.1:18082/health',timeout=2).close()
-  except OSError:print('Basalt is offline. Start your Basalt server before sending a message.')
+  if not _upstream_online():print(f'Model server ({engine_name} @ {upstream}) appears offline. Start it before sending a message.')
   show()
   while proc.poll()==None:
    prompt='[O] Reopen Veil   '

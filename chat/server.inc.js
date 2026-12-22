@@ -429,6 +429,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
  const osQ = await import('node:os');
  const pathQ = await import('node:path');
  const http = await import('node:http');
+ const httpsQ = await import('node:https');
  const cp = await import('node:child_process');
  const linesMod = await import('node:readline');
  const cryptoQ = await import('node:crypto');
@@ -523,15 +524,46 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
   };
  };
 
- const localBasalt = (endpoint, input, signal) => new Promise((resolve, reject) => {
-  const r = http.request({
-   hostname: '127.0.0.1',
-   port: 18082,
-   path: endpoint,
+ const readJsonSafe = async (filePath) => {
+  try { return JSON.parse(await fsQ.readFile(filePath, 'utf8')); } catch { return null; }
+ };
+
+ const normalizeOrigin = (raw) => {
+  const s = String(raw || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  return s.endsWith('/v1') ? s.slice(0, -3) : s;
+ };
+
+ const loadBasaltConfig = async () => {
+  const basaltPath = pathQ.join(userQ, 'Qwen4-Local', 'Basalt-Ada', 'settings.json');
+  const enginePath = pathQ.resolve(userQ, '..', 'engine.json');
+  const [cfg, eng] = await Promise.all([readJsonSafe(basaltPath), readJsonSafe(enginePath)]);
+  const fallbackProviders = [];
+  const providers = Array.isArray(cfg?.modelProviders?.openai) && cfg.modelProviders.openai.length ? cfg.modelProviders.openai : fallbackProviders;
+  let upstreamOrigin = normalizeOrigin(process.env.VEIL_UPSTREAM) || normalizeOrigin(eng?.upstream);
+  if (!upstreamOrigin) {
+   const firstUrl = normalizeOrigin(providers[0]?.baseUrl);
+   if (firstUrl && !/:18083(?:\/|$)/.test(firstUrl)) upstreamOrigin = firstUrl;
+  }
+  if (!upstreamOrigin) upstreamOrigin = 'http://127.0.0.1:18082';
+  const apiKey = String(cfg?.env?.QWEN_LOCAL_API_KEY || process.env.QWEN_LOCAL_API_KEY || 'local');
+  return { providers, omni: cfg?.omni || { enabled: true }, defaultApproval: cfg?.tools?.approvalMode || 'default', upstreamOrigin, apiKey };
+ };
+
+ const localEngineReq = (origin, apiKey, endpoint, input, signal) => new Promise((resolve, reject) => {
+  let u;
+  try { u = new URL(origin.replace(/\/+$/, '') + endpoint); } catch (e) { reject(e); return; }
+  const transport = u.protocol === 'https:' ? httpsQ : http;
+  const headers = { 'Content-Type': 'application/json' };
+  if (apiKey) headers.Authorization = 'Bearer ' + apiKey;
+  const r = transport.request({
+   hostname: u.hostname,
+   port: u.port || (u.protocol === 'https:' ? 443 : 80),
+   path: u.pathname + u.search,
    method: input ? 'POST' : 'GET',
    agent: false,
    signal,
-   headers: { Authorization: 'Bearer local', 'Content-Type': 'application/json' },
+   headers,
   }, (reply) => {
    let value = '';
    reply.setEncoding('utf8');
@@ -539,7 +571,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
    reply.on('error', reject);
    reply.on('end', () => {
     try {
-     if (reply.statusCode !== 200) throw Error();
+     if (reply.statusCode !== 200) throw Error('HTTP ' + reply.statusCode);
      resolve(JSON.parse(value));
     } catch {
      reject(Error('Local inference failed'));
@@ -550,16 +582,14 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
   r.end(input ? JSON.stringify(input) : undefined);
  });
 
- const readJsonSafe = async (filePath) => {
-  try { return JSON.parse(await fsQ.readFile(filePath, 'utf8')); } catch { return null; }
- };
-
- const loadBasaltConfig = async () => {
-  const basaltPath = pathQ.join(userQ, 'Qwen4-Local', 'Basalt-Ada', 'settings.json');
-  const cfg = await readJsonSafe(basaltPath);
-  const fallbackProviders = [];
-  const providers = Array.isArray(cfg?.modelProviders?.openai) && cfg.modelProviders.openai.length ? cfg.modelProviders.openai : fallbackProviders;
-  return { providers, omni: cfg?.omni || { enabled: true }, defaultApproval: cfg?.tools?.approvalMode || 'default' };
+ const probeEngineHealth = async (origin, apiKey, signal) => {
+  try {
+   const models = await localEngineReq(origin, apiKey, '/v1/models', null, signal);
+   const first = Array.isArray(models?.data) && models.data[0]?.id ? String(models.data[0].id) : '';
+   return { ok: true, model: first };
+  } catch {}
+  const health = await localEngineReq(origin, apiKey, '/health', null, signal);
+  return { ok: true, model: typeof health?.model === 'string' ? health.model : '' };
  };
 
  const parseSkillDesc = (raw) => {
@@ -717,7 +747,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
    vision: p.generationConfig?.modalities?.image !== false,
   }));
   let current = '';
-  try { current = (await localBasalt('/health')).model || ''; } catch {}
+  try { current = (await probeEngineHealth(basaltCfg.upstreamOrigin, basaltCfg.apiKey)).model || ''; } catch {}
   if (!current && userSettings?.model?.name) current = userSettings.model.name;
   const defaultEffort = QTC_EFFORTS.includes(userSettings?.model?.reasoningEffort) ? userSettings.model.reasoningEffort : 'xhigh';
   const defaultApproval = QTC_MODES.includes(basaltCfg.defaultApproval) ? basaltCfg.defaultApproval : 'default';
@@ -779,10 +809,10 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
 
   let activeModel = body.model || '';
   try {
-   const health = await localBasalt('/health', null, abort.signal);
+   const health = await probeEngineHealth(basaltCfg.upstreamOrigin, basaltCfg.apiKey, abort.signal);
    if (!activeModel && health?.model) activeModel = health.model;
   } catch {
-   return fail(503, 'Local Basalt did not respond. Check that it is running.');
+   return fail(503, 'Local model server did not respond (' + basaltCfg.upstreamOrigin + '). Check that your engine is running.');
   }
   if (!activeModel || !supportedModels.includes(activeModel)) activeModel = supportedModels[0];
 
@@ -866,17 +896,26 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
    emit({ session: sessionId, model: activeModel, notes: mem.count, effort, approval });
    const t0 = Date.now();
    let usage = null;
-   await new Promise((resolve, reject) => {
-    const upstream = http.request({
-     hostname: '127.0.0.1',
-     port: 18082,
-     path: '/v1/chat/completions',
+   const streamNoTools = (reqPayload) => new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(basaltCfg.upstreamOrigin.replace(/\/+$/, '') + '/v1/chat/completions'); } catch (e) { reject(e); return; }
+    const transport = u.protocol === 'https:' ? httpsQ : http;
+    const headers = { 'Content-Type': 'application/json' };
+    if (basaltCfg.apiKey) headers.Authorization = 'Bearer ' + basaltCfg.apiKey;
+    const upstream = transport.request({
+     hostname: u.hostname,
+     port: u.port || (u.protocol === 'https:' ? 443 : 80),
+     path: u.pathname + u.search,
      method: 'POST',
      agent: false,
      signal: abort.signal,
-     headers: { Authorization: 'Bearer local', 'Content-Type': 'application/json' },
+     headers,
     }, (reply) => {
-     if (reply.statusCode !== 200) { reply.resume(); reject(Error('Local Basalt error ' + reply.statusCode)); return; }
+     if (reply.statusCode !== 200) {
+      reply.resume();
+      reject(Object.assign(Error('Model server error ' + reply.statusCode), { upstreamStatus: reply.statusCode }));
+      return;
+     }
      let buf = '';
      reply.setEncoding('utf8');
      reply.on('error', reject);
@@ -898,8 +937,18 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
      reply.on('end', resolve);
     });
     upstream.on('error', reject);
-    upstream.end(JSON.stringify(payload));
+    upstream.end(JSON.stringify(reqPayload));
    });
+   try {
+    await streamNoTools(payload);
+   } catch (err) {
+    if (err?.upstreamStatus === 400 || err?.upstreamStatus === 422) {
+     const fallbackPayload = { model: activeModel, stream: true, max_tokens: 16384, messages: apiMessages };
+     await streamNoTools(fallbackPayload);
+    } else {
+     throw err;
+    }
+   }
    emit({ result: { isError: false, usage, durationMs: Date.now() - t0 }, done: true });
    if (!abort.signal.aborted) void notifyTurnCompleteQ();
    if (!res.destroyed) res.end();
@@ -1068,9 +1117,9 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     `edit(**/QWEN.local.md)`,
    ];
 
-   const activeBaseUrl = providersWithCaps.find((p) => p.id === activeModel)?.baseUrl || 'http://127.0.0.1:18082/v1';
+   const activeBaseUrl = providersWithCaps.find((p) => p.id === activeModel)?.baseUrl || (basaltCfg.upstreamOrigin + '/v1');
    const settings = {
-    env: { QWEN_LOCAL_API_KEY: 'local' },
+    env: { QWEN_LOCAL_API_KEY: basaltCfg.apiKey },
     general: { chatRecording: false, enableAutoUpdate: false },
     privacy: { usageStatisticsEnabled: false },
     telemetry: { enabled: false },
@@ -1107,7 +1156,8 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     USERPROFILE: dir,
     TEMP: dir,
     TMP: dir,
-    QWEN_LOCAL_API_KEY: 'local',
+    QWEN_LOCAL_API_KEY: basaltCfg.apiKey,
+    VEIL_UPSTREAM: basaltCfg.upstreamOrigin,
     QWEN_REAL_USERPROFILE: userQ, QWEN_TEMP_RULES: 'v8', QWEN_TEMP_ATTACHMENTS: 'native-v1',
     QWEN_CODE_MEMORY_BASE_DIR: dot,
     QWEN_CODE_MEMORY_LOCAL: '1',
@@ -1630,7 +1680,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
  } catch (err) {
   if (!res.destroyed) {
    const code = err?.httpCode || 503;
-   const msg = err?.message || 'Local Basalt did not respond. Check that it is running.';
+   const msg = err?.message || 'Local model server did not respond. Check that your engine is running.';
    if (!res.headersSent) fail(code, msg);
    else res.end(JSON.stringify({ error: msg }) + '\n');
   }

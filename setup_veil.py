@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import hashlib
 import json
@@ -15,16 +16,47 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Callable
+import urllib.error
+import urllib.parse
+import urllib.request
 import wave
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent
 QWEN_VERSION = '0.30.9'
 MANIFEST = '35eb0c420e41420f6f4eaff7a3ffd458821787d7eaffc9143f50d5dc25a4d722'
+OFFICIAL_INSTALLER_NAME = 'Qwen-Code-Desktop_0.30.9_x64-setup.exe'
+OFFICIAL_INSTALLER_URL = (
+    'https://github.com/QwenLM/qwen-code/releases/download/'
+    'desktop-v0.30.9/Qwen-Code-Desktop_0.30.9_x64-setup.exe'
+)
+OFFICIAL_INSTALLER_SHA256 = '3ca287dbaa0fc6a442f859e228bffc2dd07d0721d7c98bd9e3ba209521ba6b28'
+OFFICIAL_INSTALLER_SIZE = 51275351
+
 MARK = '.veil-install.json'
 LOCAL = sorted(f.parent.name for f in (SRC / 'skills').glob('local-*/SKILL.md'))
 CHOICES = ['temp', 'browser', 'alerts'] + LOCAL
 PRESETS = {'full': CHOICES, 'temporary': ['temp'], 'skills': ['browser'] + LOCAL, 'local': LOCAL}
+
+ENGINE_PRESETS: dict[str, tuple[str, str]] = {
+    'basalt': ('Basalt (default :8080)', 'http://127.0.0.1:8080'),
+    'basalt-ada': ('Basalt-Ada (:18082)', 'http://127.0.0.1:18082'),
+    'strata': ('Strata (:8080)', 'http://127.0.0.1:8080'),
+    'lmstudio': ('LM Studio (:1234)', 'http://127.0.0.1:1234'),
+    'llama-cpp': ('llama.cpp / llama-server (:8080)', 'http://127.0.0.1:8080'),
+    'ollama': ('Ollama (:11434)', 'http://127.0.0.1:11434'),
+    'vllm': ('vLLM (:8000)', 'http://127.0.0.1:8000'),
+    'custom': ('Custom OpenAI-compatible URL', 'http://127.0.0.1:8080'),
+}
+
+_PROBE_ENDPOINTS: list[tuple[str, str, str]] = [
+    ('basalt-ada', 'Basalt-Ada (:18082)', 'http://127.0.0.1:18082'),
+    ('basalt', 'Basalt / Strata / llama.cpp (:8080)', 'http://127.0.0.1:8080'),
+    ('lmstudio', 'LM Studio (:1234)', 'http://127.0.0.1:1234'),
+    ('ollama', 'Ollama (:11434)', 'http://127.0.0.1:11434'),
+    ('vllm', 'vLLM (:8000)', 'http://127.0.0.1:8000'),
+]
 
 
 def write(path: Path, text: str) -> None:
@@ -45,6 +77,31 @@ def run(*args, **kwargs) -> None:
     subprocess.run(args, check=True, **kwargs)
 
 
+def find_brave() -> Path | None:
+    home = Path.home()
+    cands = [
+        Path(os.environ.get('ProgramFiles', '')) / 'BraveSoftware/Brave-Browser/Application/brave.exe',
+        Path(os.environ.get('LOCALAPPDATA', '')) / 'BraveSoftware/Brave-Browser/Application/brave.exe',
+        home / 'AppData/Local/BraveSoftware/Brave-Browser/Application/brave.exe',
+        Path(os.environ.get('ProgramFiles(x86)', '')) / 'BraveSoftware/Brave-Browser/Application/brave.exe',
+    ]
+    for cand in cands:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def find_edge() -> Path | None:
+    cands = [
+        Path(os.environ.get('ProgramFiles(x86)', '')) / 'Microsoft/Edge/Application/msedge.exe',
+        Path(os.environ.get('ProgramFiles', '')) / 'Microsoft/Edge/Application/msedge.exe',
+    ]
+    for cand in cands:
+        if cand.is_file():
+            return cand
+    return None
+
+
 def find_7zip() -> Path | None:
     found = shutil.which('7z') or shutil.which('7z.exe')
     if found:
@@ -58,6 +115,198 @@ def find_7zip() -> Path | None:
     return None
 
 
+def find_winget() -> Path | None:
+    found = shutil.which('winget') or shutil.which('winget.exe')
+    return Path(found) if found else None
+
+
+def normalize_upstream(raw: str) -> str:
+    url = str(raw or '').strip()
+    if not url:
+        raise ValueError('Engine URL cannot be empty.')
+    if not re.match(r'^https?://', url, re.I):
+        url = 'http://' + url
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() not in ('http', 'https') or not parts.hostname:
+        raise ValueError(f'Invalid engine URL: {raw!r}')
+    path = parts.path.rstrip('/')
+    if path.endswith('/v1'):
+        path = path[:-3]
+    netloc = parts.netloc
+    return urllib.parse.urlunsplit((parts.scheme.lower(), netloc, path, '', '')).rstrip('/')
+
+
+def is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or '').lower()
+        return host in ('127.0.0.1', 'localhost', '::1')
+    except Exception:
+        return False
+
+
+def _opener_for_url(url: str) -> urllib.request.OpenerDirector:
+    if is_loopback_url(url):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener()
+
+
+def fetch_models(upstream: str, api_key: str = 'local', timeout: float = 1.5) -> tuple[bool, list[str], str]:
+    """Query an OpenAI-compatible engine for loaded model IDs via /v1/models (with /health fallback)."""
+    try:
+        base = normalize_upstream(upstream)
+    except ValueError as exc:
+        return False, [], str(exc)
+    opener = _opener_for_url(base)
+    headers = {'Accept': 'application/json', 'User-Agent': 'Qwen-Veil-Setup'}
+    if api_key:
+        headers['Authorization'] = f'Bearer {api_key}'
+    models: list[str] = []
+    online = False
+    detail = ''
+    try:
+        with opener.open(urllib.request.Request(base + '/v1/models', headers=headers), timeout=timeout) as resp:
+            online = True
+            data = json.loads(resp.read(2_000_000).decode('utf8', errors='replace'))
+            for item in data.get('data') or []:
+                mid = item.get('id') if isinstance(item, dict) else None
+                if isinstance(mid, str) and mid.strip() and mid.strip() not in models:
+                    models.append(mid.strip())
+    except urllib.error.HTTPError as err:
+        if err.code in (401, 403):
+            return True, [], f'Server online at {base} (HTTP {err.code} — API key required)'
+        detail = f'HTTP {err.code}'
+    except Exception as exc:
+        detail = str(exc)
+
+    if not models:
+        try:
+            with opener.open(urllib.request.Request(base + '/health', headers=headers), timeout=timeout) as resp:
+                online = True
+                raw = resp.read(256_000).decode('utf8', errors='replace')
+                try:
+                    info = json.loads(raw)
+                    m = info.get('model') if isinstance(info, dict) else None
+                    if isinstance(m, str) and m.strip():
+                        models.append(m.strip())
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    if online:
+        msg = f'Online ({len(models)} model{"s" if len(models) != 1 else ""})' if models else 'Online (no loaded model reported)'
+        return True, models, msg
+    return False, [], detail or 'Offline'
+
+
+def probe_local_engines(timeout: float = 0.5) -> list[dict]:
+    """Probe standard local engine ports concurrently and return online endpoints."""
+    def _check(entry: tuple[str, str, str]) -> dict | None:
+        key, label, url = entry
+        ok, models, msg = fetch_models(url, timeout=timeout)
+        if ok:
+            return {'engine': key, 'label': label, 'upstream': url, 'models': models, 'detail': msg}
+        return None
+
+    found: list[dict] = []
+    with ThreadPoolExecutor(max_workers=len(_PROBE_ENDPOINTS)) as pool:
+        for res in pool.map(_check, _PROBE_ENDPOINTS):
+            if res:
+                found.append(res)
+    return found
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def is_clean_pinned_runtime_dir(runtime: Path) -> bool:
+    mf = runtime / 'checksums.json'
+    if not mf.is_file():
+        return False
+    try:
+        return hashlib.sha256(mf.read_bytes()).hexdigest() == MANIFEST
+    except OSError:
+        return False
+
+
+def default_cache_dir() -> Path:
+    base = Path(os.environ.get('LOCALAPPDATA', str(Path.home() / 'AppData/Local')))
+    return base / 'Qwen Veil Cache'
+
+
+def find_local_installer() -> Path | None:
+    """Locate an already-downloaded official 0.30.9 setup .exe without executing it."""
+    candidates = [
+        Path.home() / 'Downloads' / OFFICIAL_INSTALLER_NAME,
+        SRC / OFFICIAL_INSTALLER_NAME,
+        default_cache_dir() / OFFICIAL_INSTALLER_NAME,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def download_official_installer(
+    dest_dir: Path | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
+) -> Path:
+    """Download official Qwen Code Desktop 0.30.9 NSIS installer and verify SHA-256."""
+    target_dir = dest_dir or default_cache_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / OFFICIAL_INSTALLER_NAME
+    if target.is_file() and sha256_file(target) == OFFICIAL_INSTALLER_SHA256:
+        size = target.stat().st_size
+        if progress_cb:
+            progress_cb(size, size)
+        print(f'Using verified cached installer: {target}', flush=True)
+        return target
+
+    part = target.with_name(target.name + f'.part-{secrets.token_hex(4)}')
+    print(f'Downloading official {OFFICIAL_INSTALLER_NAME} from GitHub Releases...', flush=True)
+    req = urllib.request.Request(OFFICIAL_INSTALLER_URL, headers={'User-Agent': 'Qwen-Veil-Setup'})
+    h = hashlib.sha256()
+    downloaded = 0
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp, part.open('wb') as out:
+            total = int(resp.headers.get('Content-Length') or OFFICIAL_INSTALLER_SIZE)
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                h.update(chunk)
+                downloaded += len(chunk)
+                if progress_cb:
+                    progress_cb(downloaded, total)
+        digest = h.hexdigest()
+        if digest != OFFICIAL_INSTALLER_SHA256:
+            raise ValueError(
+                f'SHA-256 mismatch on downloaded {OFFICIAL_INSTALLER_NAME}: '
+                f'expected {OFFICIAL_INSTALLER_SHA256}, got {digest}'
+            )
+        if target.exists():
+            target.unlink()
+        part.rename(target)
+        print(f'Verified SHA-256 ({digest[:16]}...) for {target.name}.', flush=True)
+        return target
+    except BaseException:
+        if part.exists():
+            try:
+                part.unlink()
+            except OSError:
+                pass
+        raise
+
+
 def extract_installer_runtime(installer: Path, extract_root: Path) -> Path:
     """Safely extract only runtime\\qwen-code\\* from an NSIS installer without running it."""
     if not installer.is_file():
@@ -65,7 +314,8 @@ def extract_installer_runtime(installer: Path, extract_root: Path) -> Path:
     seven_zip = find_7zip()
     if not seven_zip:
         raise RuntimeError(
-            '7-Zip (7z.exe) is required to extract runtime\\qwen-code\\* safely without running the installer.'
+            '7-Zip (7z.exe) is required to extract runtime\\qwen-code\\* safely without running the installer. '
+            'Install it via: winget install 7zip.7zip'
         )
     extract_root.mkdir(parents=True, exist_ok=True)
     print(f'Extracting runtime\\qwen-code\\* from {installer.name} (installer is NOT executed)...', flush=True)
@@ -83,6 +333,47 @@ def extract_installer_runtime(installer: Path, extract_root: Path) -> Path:
     if not (runtime / 'checksums.json').is_file():
         raise ValueError(f'Extracted installer did not contain runtime\\qwen-code\\checksums.json: {installer}')
     return runtime
+
+
+def create_desktop_shortcut(dst: Path, name: str = 'Qwen Veil') -> Path | None:
+    """Create a Desktop .lnk shortcut pointing to Start Qwen Veil.cmd."""
+    target = dst / 'Start Qwen Veil.cmd'
+    if not target.is_file():
+        return None
+    ps = (
+        "$desk = [Environment]::GetFolderPath('Desktop'); "
+        "$lnk = Join-Path $desk ($env:VEIL_LNK_NAME + '.lnk'); "
+        "$ws = New-Object -ComObject WScript.Shell; "
+        "$s = $ws.CreateShortcut($lnk); "
+        "$s.TargetPath = $env:VEIL_LNK_TARGET; "
+        "$s.WorkingDirectory = $env:VEIL_LNK_WORKDIR; "
+        "$s.Description = 'Launch Qwen Veil (isolated local Qwen Code)'; "
+        "$s.Save(); "
+        "Write-Output $lnk"
+    )
+    env = dict(os.environ)
+    env['VEIL_LNK_NAME'] = name
+    env['VEIL_LNK_TARGET'] = str(target)
+    env['VEIL_LNK_WORKDIR'] = str(dst)
+    try:
+        res = subprocess.run(
+            ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        out = res.stdout.strip().splitlines()
+        if out:
+            p = Path(out[-1].strip())
+            if p.is_file():
+                print('Desktop shortcut created:', p, flush=True)
+                return p
+    except Exception as exc:
+        print(f'Warning: could not create Desktop shortcut: {exc}', file=sys.stderr)
+    return None
 
 
 def validate_veil_dir(dst: Path) -> None:
@@ -106,7 +397,7 @@ def archive(dst: Path) -> Path:
 
 def select(preset: str | None, custom: str | None) -> set[str]:
     if not preset and not custom:
-        print('1  Full Veil (Temporary Chat, all skills, alerts)')
+        print('1  Full Veil (Temporary Chat, all skills, Brave, alerts)')
         print('2  Temporary Chat only')
         print('3  All skills including Brave, no Temporary Chat or alerts')
         print('4  Local skills only (no browser)')
@@ -155,6 +446,33 @@ def _read_existing_model(dst: Path) -> str | None:
         return None
 
 
+def _read_existing_api_key(dst: Path) -> str | None:
+    cfg = dst / 'Profile/Qwen4-Local/Basalt-Ada/settings.json'
+    if not cfg.is_file():
+        return None
+    try:
+        data = json.loads(cfg.read_text('utf8'))
+        val = (data.get('env') or {}).get('QWEN_LOCAL_API_KEY')
+        return str(val) if isinstance(val, str) and val.strip() else None
+    except Exception:
+        return None
+
+
+def _read_existing_engine_cfg(dst: Path) -> dict | None:
+    cfg = dst / 'engine.json'
+    if not cfg.is_file():
+        return None
+    try:
+        data = json.loads(cfg.read_text('utf8'))
+        eng = str(data.get('engine', '')).strip()
+        up = normalize_upstream(str(data.get('upstream', '')))
+        if eng and up:
+            return {'engine': eng, 'upstream': up}
+    except Exception:
+        pass
+    return None
+
+
 def _patch_runtime_files(
     app: Path,
     files: dict[str, str],
@@ -166,8 +484,8 @@ def _patch_runtime_files(
     node: Path,
 ) -> list[Path]:
     patches = sorted((SRC / 'patches').glob('*.json'))
-    if len(patches) != 7:
-        raise ValueError(f'Incomplete patch set (expected 7, found {len(patches)})')
+    if len(patches) != 8:
+        raise ValueError(f'Incomplete patch set (expected 8, found {len(patches)})')
     server_inc = (SRC / 'chat/server.inc.js').read_text('utf8')
     client_inc = 'var VEIL_BROWSER_ENABLED=' + json.dumps(browser) + ';' + (SRC / 'chat/client.inc.js').read_text('utf8')
     patched_js: list[Path] = []
@@ -177,7 +495,7 @@ def _patch_runtime_files(
         if key not in files:
             raise ValueError(f'Patch target missing from release manifest: {key}')
         name = Path(key).name
-        if name.startswith('chunk-RHLH') and not alerts:
+        if name.startswith(('chunk-RHLH', 'chunk-2YUZ')) and not alerts:
             continue
         if name.startswith(('session-', 'chunk-I5DM')) and not temp:
             continue
@@ -186,7 +504,6 @@ def _patch_runtime_files(
         target = app / key
         data = target.read_bytes()
         edits = spec['edits']
-        # Normalize to dicts sorted descending by offset so earlier offsets remain exact.
         norm = []
         for entry in edits:
             if isinstance(entry, dict):
@@ -214,7 +531,7 @@ def _patch_runtime_files(
     return patched_js
 
 
-def _verify_staged(stage: Path, final_dst: Path, features: set[str]) -> None:
+def _verify_staged(stage: Path, final_dst: Path, features: set[str], expected_upstream: str) -> None:
     """Validate every patched file, Python module, and feature invariant inside staging before swap."""
     temp = 'temp' in features
     browser = 'browser' in features
@@ -227,6 +544,9 @@ def _verify_staged(stage: Path, final_dst: Path, features: set[str]) -> None:
     ui_cfg = json.loads((stage / 'ui.json').read_text('utf8'))
     if ui_cfg.get('browser') not in ('auto', 'brave', 'edge') or not isinstance(ui_cfg.get('offlineLock'), bool):
         raise ValueError('Invalid ui.json in staging')
+    eng_cfg = json.loads((stage / 'engine.json').read_text('utf8'))
+    if eng_cfg.get('upstream') != expected_upstream or not eng_cfg.get('engine'):
+        raise ValueError('Invalid engine.json in staging')
     expected_skills = (set(LOCAL) & features) | ({'agent-browser'} if browser else set())
     actual_skills = {f.parent.name for f in q.glob('skills/*/SKILL.md')}
     if actual_skills != expected_skills:
@@ -241,17 +561,20 @@ def _verify_staged(stage: Path, final_dst: Path, features: set[str]) -> None:
         raise ValueError('Alert hook registration mismatch in staging')
     if alerts:
         hooks = json.loads((q / 'settings.json').read_text('utf8'))['hooks']
-        final_py_s = str(final_dst / 'Profile/Qwen4-Local/venv/Scripts/python.exe')
+        final_pyw_s = str(final_dst / 'Profile/Qwen4-Local/venv/Scripts/pythonw.exe')
         final_rev_s = str(final_dst / 'Profile/.qwen/qwen-review-v4.py')
         for evt in ('Notification', 'PermissionRequest', 'Stop'):
             entries = hooks.get(evt, [])
             if len(entries) != 1 or len(entries[0].get('hooks', [])) != 1:
                 raise ValueError(f'Missing {evt} hook in staging')
             h = entries[0]['hooks'][0]
-            if h.get('command') != final_py_s or h.get('args') != ['-x', final_rev_s, 'hook']:
+            if h.get('command') != final_pyw_s or h.get('args') != ['-x', final_rev_s, 'hook']:
                 raise ValueError(f'Unexpected {evt} hook path in staging')
         if not (q / 'qwen-alert-chime.wav').is_file():
             raise ValueError('Missing qwen-alert-chime.wav in staging')
+        hk_js = (stage / 'App/qwen-code/lib/chunks/chunk-2YUZS2JD.js').read_text('utf8')
+        if 'detached:true,windowsHide:true' not in hk_js:
+            raise ValueError('Hook windowsHide patch check failed in staging')
     html = (stage / 'App/qwen-code/lib/web-shell/index.html').read_text('utf8')
     if '<title>Qwen Veil</title>' not in html or '?veil=1' not in html:
         raise ValueError('index.html branding/cache-bust patch check failed in staging')
@@ -265,12 +588,13 @@ def _verify_staged(stage: Path, final_dst: Path, features: set[str]) -> None:
         raise ValueError('Brave permission control patch check failed in staging')
     if (root / 'strict_proxy.py').is_file() != (temp or browser):
         raise ValueError('strict_proxy.py presence mismatch in staging')
+    bset = json.loads((root / 'Basalt-Ada/settings.json').read_text('utf8'))
+    expected_base = 'http://127.0.0.1:18083/v1' if (temp or browser) else f'{expected_upstream}/v1'
+    if bset['modelProviders']['openai'][0]['baseUrl'] != expected_base:
+        raise ValueError(f'Model provider baseUrl mismatch in staging: {bset["modelProviders"]["openai"][0]["baseUrl"]} != {expected_base}')
     if temp or browser:
         if 'data-qwen-strict-tools-btn' not in js:
             raise ValueError('Strict toggle button missing from staged bundle')
-        bset = json.loads((root / 'Basalt-Ada/settings.json').read_text('utf8'))
-        if bset['modelProviders']['openai'][0]['baseUrl'] != 'http://127.0.0.1:18083/v1':
-            raise ValueError('Basalt proxy baseUrl mismatch in staging')
     py_files = [stage / 'Veil.py']
     if temp or browser:
         py_files.append(root / 'strict_proxy.py')
@@ -283,7 +607,6 @@ def _verify_staged(stage: Path, final_dst: Path, features: set[str]) -> None:
     for pf in py_files:
         src_text = pf.read_text('utf8')
         if pf.name == 'qwen-review-v4.py' and src_text.startswith('@echo off'):
-            # Match Python's -x flag: ignore the first batch-launcher line.
             src_text = src_text.split('\n', 1)[1]
         compile(src_text, str(pf), 'exec')
 
@@ -359,6 +682,11 @@ def build(
     stage_parent: Path | None = None,
     ui_browser: str | None = None,
     offline_ui_lock: bool | None = None,
+    engine: str | None = None,
+    upstream: str | None = None,
+    api_key: str | None = None,
+    create_shortcut: bool = False,
+    allow_missing_brave: bool = False,
 ) -> Path | None:
     """Stage, patch, verify in a disposable temp folder, and atomically promote into dst."""
     temp, browser, alerts = [k in features for k in ('temp', 'browser', 'alerts')]
@@ -369,6 +697,8 @@ def build(
 
     updating = dst.exists()
     existing_ui: dict | None = None
+    existing_eng: dict | None = None
+    existing_key: str | None = None
     if updating:
         if not allow_update:
             raise ValueError('Destination already exists. Use --update to replace safely via staging, or choose a new folder.')
@@ -376,10 +706,41 @@ def build(
         if not model:
             model = _read_existing_model(dst)
         existing_ui = _read_existing_ui_cfg(dst)
+        existing_eng = _read_existing_engine_cfg(dst)
+        existing_key = _read_existing_api_key(dst)
+
     final_ui_browser = ui_browser if ui_browser is not None else (existing_ui['browser'] if existing_ui else 'auto')
     final_offline_lock = offline_ui_lock if offline_ui_lock is not None else (existing_ui['offlineLock'] if existing_ui else True)
-    if not model or not re.fullmatch(r'[A-Za-z0-9._:/+-]{1,160}', model):
-        raise ValueError('Enter the model ID reported by local Basalt.')
+
+    if engine:
+        if engine not in ENGINE_PRESETS:
+            raise ValueError('Unknown engine. Choose from: ' + ', '.join(ENGINE_PRESETS))
+        final_engine = engine
+    elif existing_eng:
+        final_engine = existing_eng['engine']
+    else:
+        final_engine = 'basalt'
+
+    if upstream:
+        final_upstream = normalize_upstream(upstream)
+    elif engine and engine in ENGINE_PRESETS:
+        final_upstream = ENGINE_PRESETS[engine][1]
+    elif existing_eng:
+        final_upstream = existing_eng['upstream']
+    else:
+        final_upstream = ENGINE_PRESETS[final_engine][1]
+
+    final_api_key = (api_key if api_key is not None else (existing_key or 'local')).strip() or 'local'
+
+    if not model or not re.fullmatch(r'[A-Za-z0-9._:/+@ -]{1,160}', model):
+        raise ValueError('Enter the model ID served by your local inference engine.')
+
+    if install_deps and not allow_missing_brave:
+        if (browser or final_ui_browser == 'brave') and not find_brave():
+            raise RuntimeError(
+                'Brave browser is not installed, but Isolated Brave / Brave UI was selected. '
+                'Install Brave first (winget install Brave.Brave) or deselect the browser component.'
+            )
 
     manifest_path = runtime / 'checksums.json'
     if not manifest_path.is_file():
@@ -400,6 +761,7 @@ def build(
     final_root = dst / 'Profile/Qwen4-Local'
     final_q = dst / 'Profile/.qwen'
     final_py = final_root / 'venv/Scripts/python.exe'
+    final_pyw = final_root / 'venv/Scripts/pythonw.exe'
     final_review = final_q / 'qwen-review-v4.py'
 
     backup: Path | None = None
@@ -408,6 +770,7 @@ def build(
         config(stage / MARK, dict(veil=1, root=str(dst)))
         config(stage / 'features.json', sorted(features))
         config(stage / 'ui.json', dict(browser=final_ui_browser, offlineLock=bool(final_offline_lock)))
+        config(stage / 'engine.json', dict(engine=final_engine, upstream=final_upstream))
 
         app = stage / 'App/qwen-code'
         profile = stage / 'Profile'
@@ -418,6 +781,7 @@ def build(
         br = root / 'Browser'
         node = app / 'node/node.exe'
 
+        print(f'Verifying and copying {len(files)} stock runtime files...', flush=True)
         for key, digest in files.items():
             target = app / key
             copy(runtime / key, target)
@@ -425,6 +789,7 @@ def build(
                 raise ValueError('Not a clean release file: ' + key)
         (app / 'checksums.json').write_bytes(raw)
 
+        print('Applying Qwen Veil patches and verifying JavaScript syntax...', flush=True)
         _patch_runtime_files(app, files, final_py, final_review, temp, browser, alerts, node)
 
         for folder in (stage / 'Workspace', stage / 'Conversations', profile / 'AppData/Local/Temp', profile / 'AppData/Roaming'):
@@ -456,7 +821,7 @@ def build(
             )
         for skill in features.intersection(LOCAL):
             copy(SRC / 'skills' / skill / 'SKILL.md', q / 'skills' / skill / 'SKILL.md')
-        hook = dict(type='command', command=str(final_py), args=['-x', str(final_review), 'hook'], timeout=35)
+        hook = dict(type='command', command=str(final_pyw), args=['-x', str(final_review), 'hook'], timeout=35)
         config(
             q / 'settings.json',
             {
@@ -481,13 +846,14 @@ def build(
         provider = dict(
             id=model,
             name=model,
-            baseUrl='http://127.0.0.1:18083/v1' if (temp or browser) else 'http://127.0.0.1:18082/v1',
+            baseUrl='http://127.0.0.1:18083/v1' if (temp or browser) else f'{final_upstream}/v1',
             envKey='QWEN_LOCAL_API_KEY',
             generationConfig=dict(modalities=dict(image=True)),
         )
         config(
             root / 'Basalt-Ada/settings.json',
             dict(
+                env=dict(QWEN_LOCAL_API_KEY=final_api_key),
                 modelProviders=dict(openai=[provider]),
                 security=dict(auth=dict(selectedType='openai')),
                 telemetry=dict(enabled=False),
@@ -498,6 +864,7 @@ def build(
         config(root / 'Basalt-Ada/defaults.json', {'$version': 4, 'model': dict(name=model)})
 
         if install_deps:
+            print('Creating isolated Python environment and installing selected packages...', flush=True)
             run(sys.executable, '-I', '-m', 'venv', str(root / 'venv'))
             packages = ['websocket-client==1.8.0'] if browser else []
             if temp:
@@ -505,6 +872,7 @@ def build(
             if packages:
                 run(str(stage_py), '-I', '-m', 'pip', 'install', '--disable-pip-version-check', '--only-binary=:all:', *packages)
             if browser:
+                print('Installing locked agent-browser npm package...', flush=True)
                 run(
                     str(node),
                     str(app / 'node/node_modules/npm/bin/npm-cli.js'),
@@ -523,7 +891,7 @@ def build(
         )
 
         # Full validation BEFORE touching dst!
-        _verify_staged(stage, dst, features)
+        _verify_staged(stage, dst, features, final_upstream)
         print('Staging verification passed. Promoting atomically...', flush=True)
 
         if updating:
@@ -538,7 +906,6 @@ def build(
             try:
                 _rename_with_retry(stage, dst, retries=8, delay=0.3)
             except BaseException:
-                # Roll back immediately so the user never loses their working install.
                 try:
                     _rename_with_retry(backup, dst, retries=8, delay=0.3)
                 except OSError as rb_exc:
@@ -556,7 +923,7 @@ def build(
                 )
             else:
                 if keep_backup:
-                    print(f'Carried forward Conversations, Workspace, Window/Window-UI, ui.json, and STRICT_TOOLS.\nPrevious install kept at: {backup}')
+                    print(f'Carried forward Conversations, Workspace, Window/Window-UI, ui.json, engine.json, and STRICT_TOOLS.\nPrevious install kept at: {backup}')
                 else:
                     _remove_tree_quiet(backup)
                     backup = None
@@ -566,26 +933,105 @@ def build(
         if alerts and install_deps:
             run(str(final_py), '-I', '-B', '-x', str(final_review), 'probe')
 
-        print('Ready:', dst)
+        if create_shortcut:
+            create_desktop_shortcut(dst)
+
+        print(f'Ready: {dst}  (engine: {final_engine} @ {final_upstream}, model: {model})', flush=True)
         return backup
     except BaseException:
-        # Failure during staging, patching, dep install, or verification leaves dst untouched.
         if stage.exists():
             _remove_tree_quiet(stage)
         raise
 
 
+def _interactive_choose_engine_and_model(
+    dst: Path,
+    updating: bool,
+    engine: str | None,
+    upstream: str | None,
+    model: str | None,
+    api_key: str | None,
+) -> tuple[str, str, str, str]:
+    detected = probe_local_engines(timeout=0.5)
+    existing_eng = _read_existing_engine_cfg(dst) if updating else None
+    existing_model = _read_existing_model(dst) if updating else None
+    existing_key = _read_existing_api_key(dst) if updating else None
+
+    if not engine and not upstream:
+        if detected:
+            print('\nDetected running local model server(s):')
+            for i, d in enumerate(detected, 1):
+                m_preview = ', '.join(d['models'][:3]) if d['models'] else 'no model listed'
+                print(f"  {i}  {d['label']} -> {d['upstream']}  [{m_preview}]")
+        keys = list(ENGINE_PRESETS)
+        print('\nSelect inference engine:')
+        for i, key in enumerate(keys, 1):
+            label, default_url = ENGINE_PRESETS[key]
+            print(f'  {i}  {label:34s} ({default_url})')
+        default_hint = detected[0]['engine'] if detected else (existing_eng['engine'] if existing_eng else 'basalt')
+        pick = input(f'Choose 1-{len(keys)} or press Enter for {default_hint}: ').strip()
+        if not pick:
+            engine = default_hint
+            upstream = detected[0]['upstream'] if (detected and detected[0]['engine'] == default_hint) else (existing_eng['upstream'] if existing_eng and existing_eng['engine'] == default_hint else ENGINE_PRESETS[engine][1])
+        elif pick.isdigit() and 1 <= int(pick) <= len(keys):
+            engine = keys[int(pick) - 1]
+            if engine == 'custom':
+                upstream = normalize_upstream(input('Enter OpenAI-compatible server URL (e.g. http://127.0.0.1:8080): ').strip())
+            else:
+                upstream = ENGINE_PRESETS[engine][1]
+        else:
+            raise ValueError('Invalid engine selection.')
+    else:
+        engine = engine or (existing_eng['engine'] if existing_eng else 'custom')
+        upstream = normalize_upstream(upstream or ENGINE_PRESETS[engine][1])
+
+    if api_key is None:
+        if not is_loopback_url(upstream):
+            api_key = input('API key for non-loopback endpoint (Enter=local): ').strip() or 'local'
+        else:
+            api_key = existing_key or 'local'
+
+    if not model:
+        ok, models, _ = fetch_models(upstream, api_key=api_key, timeout=1.2)
+        if ok and models:
+            print(f'\nModels reported by {upstream}:')
+            for i, m in enumerate(models[:12], 1):
+                print(f'  {i}  {m}')
+            ans = input(f'Pick 1-{min(len(models), 12)}, type a model ID, or press Enter for [{models[0]}]: ').strip()
+            if not ans:
+                model = models[0]
+            elif ans.isdigit() and 1 <= int(ans) <= min(len(models), 12):
+                model = models[int(ans) - 1]
+            else:
+                model = ans
+        elif existing_model:
+            ans = input(f'Model ID (Enter to keep [{existing_model}]): ').strip()
+            model = ans or existing_model
+        else:
+            model = input(f'Model ID served by {engine} ({upstream}): ').strip()
+
+    return engine, upstream, model, api_key
+
+
 def main() -> None:
     base = Path(os.environ['LOCALAPPDATA'])
+    default_runtime = base / 'Qwen Code Desktop/runtime/qwen-code'
     p = argparse.ArgumentParser(description=f'Qwen Veil installer/updater (pinned to Qwen Code Desktop {QWEN_VERSION})')
     p.add_argument('action', choices=['install', 'rewind'])
-    p.add_argument('--runtime', type=Path, default=base / 'Qwen Code Desktop/runtime/qwen-code', help='Clean runtime dir or NSIS .exe installer')
+    p.add_argument('--runtime', type=Path, help='Clean runtime dir or NSIS .exe installer (auto-detected if omitted)')
+    p.add_argument('--download-runtime', action='store_true', help=f'Download official Qwen Code Desktop {QWEN_VERSION} from GitHub Releases (SHA-256 verified)')
     p.add_argument('--dest', type=Path, default=base / 'Qwen Veil')
-    p.add_argument('--model', help='Local Basalt vision model ID (defaults to existing model on --update)')
+    p.add_argument('--engine', choices=list(ENGINE_PRESETS), help='Inference engine preset')
+    p.add_argument('--upstream', help='OpenAI-compatible server base URL (e.g. http://127.0.0.1:8080)')
+    p.add_argument('--api-key', help='Optional API key (defaults to "local")')
+    p.add_argument('--model', help='Model ID served by your engine (defaults to existing model on --update)')
     p.add_argument('--update', action='store_true', help='Safely update an existing Veil installation via disposable staging + atomic swap')
     p.add_argument('--no-keep-backup', action='store_true', help='Remove the timestamped backup after successful --update and data carry-forward')
     p.add_argument('--ui-browser', choices=['auto', 'brave', 'edge'], help='UI host browser (default: auto = Brave if installed, else Edge)')
     p.add_argument('--no-offline-ui-lock', action='store_true', help='Disable the default non-loopback network/DNS block on the UI window')
+    p.add_argument('--shortcut', action='store_true', help='Create a Desktop shortcut (Qwen Veil.lnk)')
+    p.add_argument('--no-shortcut', action='store_true', help='Skip creating a Desktop shortcut')
+    p.add_argument('--allow-missing-brave', action='store_true', help='Proceed even if Brave browser is not detected')
     options = p.add_mutually_exclusive_group()
     options.add_argument('--preset', choices=PRESETS)
     options.add_argument('--components', help='Comma-separated features: ' + ', '.join(CHOICES))
@@ -594,21 +1040,73 @@ def main() -> None:
     if a.action == 'rewind':
         archive(dst)
         return
+
     interactive = not a.preset and not a.components
     features = select(a.preset, a.components)
+
+    if 'browser' in features and not a.allow_missing_brave and not find_brave():
+        print('\nWARNING: Brave browser was not found on this PC.')
+        print('Isolated Brave (agent-browser) requires Brave. Install via: winget install Brave.Brave')
+        if interactive:
+            ans = input('Continue anyway? [y/N]: ').strip().lower()
+            if ans != 'y':
+                raise SystemExit('Cancelled — install Brave first or choose Local skills / Temporary Chat.')
+            a.allow_missing_brave = True
+
     ui_browser: str | None = a.ui_browser
     offline_ui_lock: bool | None = False if a.no_offline_ui_lock else None
+    create_sc = bool(a.shortcut)
     if interactive and ui_browser is None:
-        pick = input('UI window browser [1=Auto (Brave preferred, offline-locked), 2=Brave, 3=Edge] (Enter=1): ').strip()
+        brave_tag = 'Brave detected' if find_brave() else 'Brave not installed -> Edge'
+        pick = input(f'UI window browser [1=Auto ({brave_tag}), 2=Brave, 3=Edge] (Enter=1): ').strip()
         ui_browser = {'2': 'brave', '3': 'edge'}.get(pick, 'auto')
     if interactive and offline_ui_lock is None:
         lock_ans = input('Keep UI window strictly offline / loopback-only? [Y/n] (Enter=Y): ').strip().lower()
         offline_ui_lock = lock_ans != 'n'
-    model = a.model
-    if not model and not (a.update and dst.exists() and _read_existing_model(dst)):
-        model = input('Local Basalt vision model ID: ').strip()
-    runtime_input = a.runtime.expanduser().resolve()
+    if interactive and not a.shortcut and not a.no_shortcut:
+        sc_ans = input('Create a Desktop shortcut (Qwen Veil)? [Y/n] (Enter=Y): ').strip().lower()
+        create_sc = sc_ans != 'n'
+
+    updating = a.update and dst.exists()
+    if interactive:
+        engine, upstream, model, api_key = _interactive_choose_engine_and_model(
+            dst, updating, a.engine, a.upstream, a.model, a.api_key
+        )
+    else:
+        engine = a.engine
+        upstream = a.upstream
+        model = a.model
+        api_key = a.api_key
+        if not model and not (updating and _read_existing_model(dst)):
+            model = input('Model ID served by your engine: ').strip()
+
+    runtime_input: Path | None = a.runtime.expanduser().resolve() if a.runtime else None
+    download_now = bool(a.download_runtime)
+    if not runtime_input and not download_now:
+        if is_clean_pinned_runtime_dir(default_runtime):
+            runtime_input = default_runtime
+        else:
+            local_exe = find_local_installer()
+            if local_exe:
+                runtime_input = local_exe
+                print(f'Auto-detected {local_exe.name} at {local_exe}', flush=True)
+            elif interactive:
+                print(f'\nClean Qwen Code Desktop {QWEN_VERSION} runtime was not found locally.')
+                ans = input(f'Download official {OFFICIAL_INSTALLER_NAME} (51.3 MB, SHA-256 verified) from GitHub? [Y/n] (Enter=Y): ').strip().lower()
+                if ans != 'n':
+                    download_now = True
+                else:
+                    manual = input('Drag-and-drop or paste path to clean runtime folder or setup .exe: ').strip().strip('"')
+                    if not manual:
+                        raise SystemExit('Cancelled.')
+                    runtime_input = Path(manual).expanduser().resolve()
+            else:
+                runtime_input = default_runtime
+
     try:
+        if download_now:
+            runtime_input = download_official_installer()
+        assert runtime_input is not None
         if runtime_input.is_file() and runtime_input.suffix.lower() == '.exe':
             with tempfile.TemporaryDirectory(prefix='veil-extract-') as td:
                 extracted = extract_installer_runtime(runtime_input, Path(td))
@@ -621,6 +1119,11 @@ def main() -> None:
                     keep_backup=not a.no_keep_backup,
                     ui_browser=ui_browser,
                     offline_ui_lock=offline_ui_lock,
+                    engine=engine,
+                    upstream=upstream,
+                    api_key=api_key,
+                    create_shortcut=create_sc,
+                    allow_missing_brave=a.allow_missing_brave,
                 )
         else:
             build(
@@ -632,6 +1135,11 @@ def main() -> None:
                 keep_backup=not a.no_keep_backup,
                 ui_browser=ui_browser,
                 offline_ui_lock=offline_ui_lock,
+                engine=engine,
+                upstream=upstream,
+                api_key=api_key,
+                create_shortcut=create_sc,
+                allow_missing_brave=a.allow_missing_brave,
             )
     except Exception:
         print('Installation stopped. Staging files were discarded and your existing installation was left untouched.')
