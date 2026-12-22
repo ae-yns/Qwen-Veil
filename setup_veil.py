@@ -397,29 +397,51 @@ def extract_installer_runtime(installer: Path, extract_root: Path) -> Path:
     return runtime
 
 
+def find_base_pythonw(dst: Path | None = None) -> Path | None:
+    """Locate the real base pythonw.exe (never venv\\Scripts\\pythonw.exe) for zero-console GUI launch."""
+    if dst is not None:
+        cfg = dst / 'Profile/Qwen4-Local/venv/pyvenv.cfg'
+        if cfg.is_file():
+            try:
+                for line in cfg.read_text('utf8', errors='ignore').splitlines():
+                    if line.lower().startswith('home') and '=' in line:
+                        cand = Path(line.split('=', 1)[1].strip()) / 'pythonw.exe'
+                        if cand.is_file():
+                            return cand
+            except OSError:
+                pass
+    cand = Path(sys.base_prefix) / 'pythonw.exe'
+    return cand if cand.is_file() else None
+
+
 def create_desktop_shortcut(dst: Path, name: str = 'Qwen Veil') -> Path | None:
-    """Create a Desktop .lnk shortcut pointing to Start Qwen Veil.cmd (with native icon & hidden launch in WebView2 mode)."""
+    """Create a Desktop .lnk shortcut (zero-console base pythonw.exe + native icon in WebView2 mode)."""
     target = dst / 'Start Qwen Veil.cmd'
     if not target.is_file():
         return None
     ui_cfg = _read_existing_ui_cfg(dst) or {}
     native_exe = dst / 'App/qwen-code-desktop.exe'
     use_native = ui_cfg.get('browser') == 'webview2' and native_exe.is_file()
+    base_pyw = find_base_pythonw(dst) if use_native else None
+    lnk_target = str(base_pyw) if (use_native and base_pyw) else str(target)
+    lnk_args = f'-B "{dst / "Veil.py"}" --supervise-native' if (use_native and base_pyw) else ''
     ps = (
         "$desk = [Environment]::GetFolderPath('Desktop'); "
         "$lnk = Join-Path $desk ($env:VEIL_LNK_NAME + '.lnk'); "
         "$ws = New-Object -ComObject WScript.Shell; "
         "$s = $ws.CreateShortcut($lnk); "
         "$s.TargetPath = $env:VEIL_LNK_TARGET; "
+        "if ($env:VEIL_LNK_ARGS) { $s.Arguments = $env:VEIL_LNK_ARGS }; "
         "$s.WorkingDirectory = $env:VEIL_LNK_WORKDIR; "
         "$s.Description = 'Launch Qwen Veil (isolated local Qwen Code)'; "
-        "if ($env:VEIL_LNK_ICON) { $s.IconLocation = $env:VEIL_LNK_ICON; $s.WindowStyle = 7 }; "
+        "if ($env:VEIL_LNK_ICON) { $s.IconLocation = $env:VEIL_LNK_ICON }; "
         "$s.Save(); "
         "Write-Output $lnk"
     )
     env = dict(os.environ)
     env['VEIL_LNK_NAME'] = name
-    env['VEIL_LNK_TARGET'] = str(target)
+    env['VEIL_LNK_TARGET'] = lnk_target
+    env['VEIL_LNK_ARGS'] = lnk_args
     env['VEIL_LNK_WORKDIR'] = str(dst)
     env['VEIL_LNK_ICON'] = f'{native_exe},0' if use_native else ''
     try:

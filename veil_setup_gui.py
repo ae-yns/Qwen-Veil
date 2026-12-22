@@ -1179,8 +1179,20 @@ class VeilSetupApp:
             return
         ui_cfg = setup_veil._read_existing_ui_cfg(dst) or {}
         if ui_cfg.get('browser') == 'webview2' and (dst / 'App/qwen-code-desktop.exe').is_file():
-            py_exe = dst / 'Profile/Qwen4-Local/venv/Scripts/python.exe'
             veil_py = dst / 'Veil.py'
+            base_pyw = setup_veil.find_base_pythonw(dst)
+            py_exe = dst / 'Profile/Qwen4-Local/venv/Scripts/python.exe'
+            if veil_py.is_file() and base_pyw:
+                subprocess.Popen(
+                    [str(base_pyw), '-B', str(veil_py), '--supervise-native'],
+                    cwd=str(dst),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    creationflags=getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0),
+                )
+                return
             if py_exe.is_file() and veil_py.is_file():
                 subprocess.Popen(
                     [str(py_exe), '-B', str(veil_py), '--supervise-native'],
@@ -1188,7 +1200,8 @@ class VeilSetupApp:
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW | getattr(subprocess, 'DETACHED_PROCESS', 0),
+                    close_fds=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
                 )
                 return
         subprocess.Popen(['cmd', '/c', 'start', '""', str(launcher)], cwd=str(dst))

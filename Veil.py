@@ -250,6 +250,17 @@ def show():
  ui_dir=v/('Window-UI' if kind=='brave' else 'Window')
  _seed_offline_ui_profile(ui_dir,kind)
  sp.Popen([str(exe),*_ui_flags(kind,ui_dir)],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+def _base_pythonw():
+ cfg=r/'venv/pyvenv.cfg'
+ if cfg.is_file():
+  try:
+   for line in cfg.read_text('utf8',errors='ignore').splitlines():
+    if line.lower().startswith('home') and '=' in line:
+     cand=Path(line.split('=',1)[1].strip())/'pythonw.exe'
+     if cand.is_file():return cand
+  except OSError:pass
+ cand=Path(sys.base_prefix)/'pythonw.exe'
+ return cand if cand.is_file() else None
 def start_strict_proxy(reuse_existing=False):
  if not strict_script.is_file():return None
  if reuse_existing:
@@ -257,7 +268,11 @@ def start_strict_proxy(reuse_existing=False):
    opener.open(f'http://127.0.0.1:{strict_port}/__strict/status',timeout=0.5).close()
    return None
   except OSError:pass
- proc=sp.Popen([py,'-B',str(strict_script),'--host','127.0.0.1','--port',str(strict_port),'--upstream',upstream,'--flag-file',str(strict_flag)],stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW)
+ pyw=_base_pythonw()
+ if pyw:
+  proc=sp.Popen([str(pyw),'-B',str(strict_script),'--host','127.0.0.1','--port',str(strict_port),'--upstream',upstream,'--flag-file',str(strict_flag)],stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,close_fds=True)
+ else:
+  proc=sp.Popen([py,'-B',str(strict_script),'--host','127.0.0.1','--port',str(strict_port),'--upstream',upstream,'--flag-file',str(strict_flag)],stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,close_fds=True,creationflags=sp.CREATE_NO_WINDOW)
  _track_child(proc)
  for _ in range(40):
   if proc.poll()!=None:raise RuntimeError('Strict tools proxy stopped during startup.')
@@ -399,8 +414,11 @@ def main():
   return
  use_native=(ui_pref=='webview2' and desktop_exe.is_file() and '--check' not in sys.argv and '--console' not in sys.argv)
  if use_native:
-  print(f'Launching Qwen Veil (Native WebView2, engine: {engine_name} @ {upstream})...',flush=True)
-  sp.Popen([py,'-B',str(Path(__file__).resolve()),'--supervise-native'],cwd=str(v),stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW|getattr(sp,'DETACHED_PROCESS',0))
+  pyw=_base_pythonw()
+  if pyw:
+   sp.Popen([str(pyw),'-B',str(Path(__file__).resolve()),'--supervise-native'],cwd=str(v),stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,close_fds=True,creationflags=getattr(sp,'CREATE_NEW_PROCESS_GROUP',0))
+  else:
+   sp.Popen([py,'-B',str(Path(__file__).resolve()),'--supervise-native'],cwd=str(v),stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,close_fds=True,creationflags=sp.CREATE_NO_WINDOW)
   return
  print(f'Starting Qwen Veil (engine: {engine_name} @ {upstream})...',flush=True)
  _ensure_safe_omni_setting()
