@@ -1,26 +1,30 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 
-set "PY_CMD="
+set "PY_EXE="
 for %%V in (3.13 3.12 3.14 3.11) do (
-  if not defined PY_CMD (
-    py -%%V -c "import sys; raise SystemExit(0 if sys.version_info >= (3,11) else 1)" >nul 2>&1
-    if not errorlevel 1 set "PY_CMD=py -%%V"
+  for /f "usebackq delims=" %%P in (`py -%%V -c "import sys; sys.version_info>=(3,11) and print(sys.executable)" 2^>nul`) do (
+    if not defined PY_EXE if exist "%%P" set "PY_EXE=%%P"
   )
 )
-if not defined PY_CMD if exist "%USERPROFILE%\AppData\Local\Programs\Python\Python313\python.exe" (
-  set "PY_CMD="%USERPROFILE%\AppData\Local\Programs\Python\Python313\python.exe""
+if not defined PY_EXE (
+  for %%D in (Python313 Python312 Python314 Python311) do (
+    if not defined PY_EXE if exist "%LOCALAPPDATA%\Programs\Python\%%D\python.exe" set "PY_EXE=%LOCALAPPDATA%\Programs\Python\%%D\python.exe"
+    if not defined PY_EXE if exist "%ProgramFiles%\%%D\python.exe" set "PY_EXE=%ProgramFiles%\%%D\python.exe"
+  )
 )
-if not defined PY_CMD (
-  py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3,11) else 1)" >nul 2>&1
-  if not errorlevel 1 set "PY_CMD=py -3"
+if not defined PY_EXE (
+  for /f "usebackq delims=" %%P in (`py -3 -c "import sys; sys.version_info>=(3,11) and print(sys.executable)" 2^>nul`) do (
+    if not defined PY_EXE if exist "%%P" set "PY_EXE=%%P"
+  )
 )
-if not defined PY_CMD (
-  python -c "import sys; raise SystemExit(0 if sys.version_info >= (3,11) else 1)" >nul 2>&1
-  if not errorlevel 1 set "PY_CMD=python"
+if not defined PY_EXE (
+  for /f "usebackq delims=" %%P in (`python -c "import sys; sys.version_info>=(3,11) and print(sys.executable)" 2^>nul`) do (
+    if not defined PY_EXE if exist "%%P" set "PY_EXE=%%P"
+  )
 )
 
-if not defined PY_CMD (
+if not defined PY_EXE (
   echo Python 3.11+ ^(3.13 recommended^) with Tk is required to run Qwen Veil Setup.
   echo Install it via:  winget install Python.Python.3.13
   echo Or download from: https://www.python.org/downloads/
@@ -29,18 +33,26 @@ if not defined PY_CMD (
   exit /b 1
 )
 
-if "%~1"=="" (
-  set "PYW_EXE="
-  for /f "usebackq delims=" %%P in (`%PY_CMD% -I -c "import os, sys, tkinter; exe=sys.executable; w=os.path.join(os.path.dirname(exe),'pythonw.exe'); print(w if os.path.isfile(w) else '')" 2^>nul`) do set "PYW_EXE=%%P"
-  if defined PYW_EXE (
-    start "" "%PYW_EXE%" -I -B "%~dp0veil_setup_gui.py"
-    exit /b 0
-  )
-  %PY_CMD% -I -B "%~dp0veil_setup_gui.py"
-  set "rc=%errorlevel%"
-  if not "%rc%"=="0" pause
-  exit /b %rc%
-)
+if not "%~1"=="" goto :run_cli
 
-%PY_CMD% -I -B "%~dp0veil_setup_gui.py" --dispatch %*
+set "PYW_EXE="
+for %%I in ("%PY_EXE%") do set "PYW_EXE=%%~dpIpythonw.exe"
+if not exist "%PYW_EXE%" set "PYW_EXE="
+if defined PYW_EXE (
+  "%PY_EXE%" -I -c "import tkinter" >nul 2>&1
+  if errorlevel 1 set "PYW_EXE="
+)
+if defined PYW_EXE goto :run_gui_pyw
+
+"%PY_EXE%" -I -B "%~dp0veil_setup_gui.py"
+set "rc=%errorlevel%"
+if not "%rc%"=="0" pause
+exit /b %rc%
+
+:run_gui_pyw
+start "" "%PYW_EXE%" -I -B "%~dp0veil_setup_gui.py"
+exit /b 0
+
+:run_cli
+"%PY_EXE%" -I -B "%~dp0veil_setup_gui.py" --dispatch %*
 exit /b %errorlevel%

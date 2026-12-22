@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import traceback
 import webbrowser
 from pathlib import Path
 
@@ -18,6 +19,12 @@ sys.path.insert(0, str(SRC))
 
 import check_runtime  # noqa: E402
 import setup_veil  # noqa: E402
+
+_tcl_root = Path(sys.base_prefix) / 'tcl'
+if (_tcl_root / 'tcl8.6').is_dir() and 'TCL_LIBRARY' not in os.environ:
+    os.environ['TCL_LIBRARY'] = str(_tcl_root / 'tcl8.6')
+if (_tcl_root / 'tk8.6').is_dir() and 'TK_LIBRARY' not in os.environ:
+    os.environ['TK_LIBRARY'] = str(_tcl_root / 'tk8.6')
 
 try:
     import tkinter as tk
@@ -1126,4 +1133,27 @@ def main() -> None:
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:
+        tb = traceback.format_exc()
+        log_path = Path(tempfile.gettempdir()) / 'qwen-veil-setup-error.log'
+        try:
+            log_path.write_text(tb, encoding='utf8')
+        except OSError:
+            pass
+        if '--smoke-test' in sys.argv or '--dispatch' in sys.argv:
+            print(tb, file=sys.stderr)
+            raise SystemExit(1)
+        try:
+            ctypes.windll.user32.MessageBoxW(
+                None,
+                f'Qwen Veil Setup encountered an error:\n\n{tb[-1200:]}\n\nFull log: {log_path}',
+                'Qwen Veil Setup Error',
+                0x10,
+            )
+        except Exception:
+            print(tb, file=sys.stderr)
+        raise SystemExit(1)
