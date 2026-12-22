@@ -1,0 +1,18 @@
+{
+  "browser": {
+    "clear_data": {
+      "brave_leo_on_exit": true,
+      "browsing_history_on_exit": true,
+      "cache_on_exit": true,
+      "cookies_on_exit": true,
+      "download_history_on_exit": true,
+      "form_data_on_exit": true,
+      "hosted_apps_data_on_exit": true
+    }
+  },
+  "credentials_enable_service": false,
+  "profile": {
+    "cookie_controls_mode": 1,
+    "password_manager_enabled": false
+  }
+}
