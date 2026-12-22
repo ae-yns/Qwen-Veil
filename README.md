@@ -82,10 +82,10 @@ No model weights or upstream Qwen binaries are bundled in this repository. Durin
 .\Qwen-Veil-Setup.cmd --preset full --engine basalt --model my-model --download-runtime --shortcut
 .\Qwen-Veil-Setup.cmd --preset full --engine lmstudio --model my-model
 .\Qwen-Veil-Setup.cmd --preset temporary --engine strata --model my-model
-.\Qwen-Veil-Setup.cmd --components temp,local-pdf,alerts --engine ollama --model qwen3:32b --dest "D:\Veil Test"
-.\Qwen-Veil-Setup.cmd update --installer "C:\Path\To\Qwen-Code-Desktop_0.30.9_x64-setup.exe"
-.\Qwen-Veil-Setup.cmd check --runtime "C:\Path\To\Qwen-Code-Desktop_0.30.9_x64-setup.exe"
-.\Qwen-Veil-Setup.cmd rewind --dest "D:\Veil Test"
+.\Qwen-Veil-Setup.cmd --components temp,local-pdf,alerts --engine ollama --model qwen3:32b --dest "C:\Qwen-Veil-Test"
+.\Qwen-Veil-Setup.cmd update --installer "$env:USERPROFILE\Downloads\Qwen-Code-Desktop_0.30.9_x64-setup.exe"
+.\Qwen-Veil-Setup.cmd check --runtime "$env:USERPROFILE\Downloads\Qwen-Code-Desktop_0.30.9_x64-setup.exe"
+.\Qwen-Veil-Setup.cmd rewind --dest "C:\Qwen-Veil-Test"
 ```
 
 Useful CLI flags:
