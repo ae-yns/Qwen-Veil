@@ -1,6 +1,6 @@
 # Benchmarks
 
-All tests ran against a local OpenAI-compatible Basalt `0.10.0` server (4-bit quantized vision model, `total_slots: 1`, `n_ctx: 131072`, requests paced at `--delay 1.5s` unless noted). Model IDs, personal paths, and private data are excluded.
+All tests ran against a local OpenAI-compatible Basalt `0.10.0` server running **Qwen 35B-A3B Q4xl** (`total_slots: 1`, `n_ctx: 131072`, requests paced at `--delay 1.5s` unless noted). Personal paths and private data are excluded.
 
 ## Summary
 
@@ -64,7 +64,7 @@ Metrics show `passed/total (%)` and model-decision latency `p50 / p95` (excludin
 
 ## Known limits and untested items
 
-- Benchmarks ran on one local quantized 4-bit vision model; results will vary on other models or quantizations.
+- Benchmarks ran on one local model (**Qwen 35B-A3B Q4xl**); results will vary on other models or quantizations.
 - Clean disposable `0.30.9` Veil installs (all 4 presets + custom combinations), atomic `--update` from the NSIS `.exe` (extracted via 7-Zip without running the installer), simulated staging-failure rollback, `components.py`, `downloads.py`, `Veil.py --check`, and visual rendering of `Strict: ON`, Brave controls, and Temporary Chat on `0.30.9` all passed (`4231/4231` stock files). Standalone offline-locked Brave `Window-UI` launch testing and live click-through of Temporary Chat Markdown rendering, `window.__qtcOpenSaved`, and No-tools file attachments on `0.30.9` remain pending.
 - `duck_search.py` flaked once live (`Brave could not confirm DuckDuckGo`) without an automatic retry.
 - `B05_pdf` was not re-run after adding the multi-page rotation tip.
