@@ -1,11 +1,12 @@
 # Component guide
 
-The launcher always creates a separate Windows profile, workspace and conversations directory. It connects to any OpenAI-compatible engine configured in `engine.json` (Basalt `:8080`, Basalt-Ada `:18082`, Strata `:8080`, LM Studio `:1234`, llama.cpp `:8080`, Ollama `:11434`, vLLM `:8000`, or a custom URL). When `temp` or `browser` is installed, `Veil.py` also runs `chat/strict_proxy.py` on 127.0.0.1 port 18083 forwarding to your configured engine (default `Strict: ON`, toggleable anytime via the chat bar or `[S]` in the console, saved in `Profile/Qwen4-Local/STRICT_TOOLS`). The placeholder key "local" is used by default for local engines. No account or production key is supplied.
+The launcher always creates a separate Windows profile, workspace and conversations directory. It connects to any OpenAI-compatible engine configured in `engine.json` (Basalt `:8080`, Basalt-Ada `:18082`, Strata `:8080`, LM Studio `:1234`, llama.cpp `:8080`, Ollama `:11434`, vLLM `:8000`, or a custom local/LAN URL) and can configure multiple models plus automatic `/v1/models` syncing (`autoSyncModels: true`). When the standalone `strict` component is installed (included by default across all presets, even without Brave/`agent-browser`), `Veil.py` runs `chat/strict_proxy.py` on 127.0.0.1 port 18083 forwarding to your configured engine (default `Strict: ON`, toggleable anytime via the chat bar in both Normal Chat and Temporary Chat or `[S]` in the console, saved in `Profile/Qwen4-Local/STRICT_TOOLS`). The placeholder key "local" is used by default for local engines. No account or production key is supplied.
 
 | Component | What gets installed |
 |---|---|
-| temp | Temporary Chat entry, approval and session changes, native attachments, `strict_proxy.py` toggleable `anyOf` proxy, and document reader with pypdf, openpyxl, et-xmlfile and defusedxml |
-| browser | agent-browser skill, isolated Brave launcher with `VEIL_BROWSER_AGENT=1` guard blocking agent-invoked `enable`/`disable`/`test`, permission controls, `strict_proxy.py` toggleable `anyOf` proxy, websocket-client and locked npm dependencies |
+| temp | Temporary Chat entry, approval and session changes, native attachments, live model refresh, and document reader with pypdf, openpyxl, et-xmlfile and defusedxml |
+| browser | agent-browser skill, isolated Brave launcher with `VEIL_BROWSER_AGENT=1` guard blocking agent-invoked `enable`/`disable`/`test`, permission controls, websocket-client and locked npm dependencies |
+| strict | Standalone `strict_proxy.py` toggleable `anyOf` tool-calling proxy on `127.0.0.1:18083` plus in-chat `Strict: ON / OFF` and console `[S]` toggles (works independently with or without Brave or Temporary Chat) |
 | alerts | Native notification helper, generated tone, hook registration and permission popup patch |
 | local-docx, local-pptx, local-spreadsheets | Office file guidance for python-docx, python-pptx and openpyxl |
 | local-pdf, local-svg | PDF and SVG guidance for pypdf, ReportLab and defusedxml |

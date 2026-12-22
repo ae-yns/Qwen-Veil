@@ -184,6 +184,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
  const body = req.body || {};
  const browserRequest = !!body.braveReview || typeof body.browserFullAccess === 'string';
  const strictRequest = typeof body.strictTools === 'string';
+ if (strictRequest && process.env.VEIL_STRICT === '0') return fail(404, 'Strict tools proxy not installed');
  if (!strictRequest && process.env.VEIL_BROWSER !== '1' && browserRequest) return fail(404,'Browser not installed');
  if (!strictRequest && process.env.VEIL_TEMP !== '1' && !browserRequest) return fail(404,'Temporary Chat not installed');
  if (strictRequest) {
@@ -546,7 +547,29 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
   }
   if (!upstreamOrigin) upstreamOrigin = 'http://127.0.0.1:18082';
   const apiKey = String(cfg?.env?.QWEN_LOCAL_API_KEY || process.env.QWEN_LOCAL_API_KEY || 'local');
-  return { providers, omni: cfg?.omni || { enabled: true }, defaultApproval: cfg?.tools?.approvalMode || 'default', upstreamOrigin, apiKey };
+  const autoSyncModels = eng?.autoSyncModels !== false;
+  const useStrict = process.env.VEIL_STRICT === '1' || providers.some((p) => /:18083(?:\/|$)/.test(String(p?.baseUrl || '')));
+  const providerBaseUrl = useStrict ? 'http://127.0.0.1:18083/v1' : (upstreamOrigin + '/v1');
+  return { providers, omni: cfg?.omni || { enabled: true }, defaultApproval: cfg?.tools?.approvalMode || 'default', upstreamOrigin, apiKey, autoSyncModels, providerBaseUrl };
+ };
+
+ const mergeLiveModels = (basaltCfg, liveIds) => {
+  const out = [...basaltCfg.providers];
+  if (!basaltCfg.autoSyncModels || !Array.isArray(liveIds) || !liveIds.length) return out;
+  const seen = new Set(out.map((p) => p.id));
+  for (const rawId of liveIds) {
+   const id = typeof rawId === 'string' ? rawId.trim() : '';
+   if (!id || seen.has(id) || !/^[A-Za-z0-9._:/+@ -]{1,160}$/.test(id)) continue;
+   seen.add(id);
+   out.push({
+    id,
+    name: id,
+    baseUrl: basaltCfg.providerBaseUrl,
+    envKey: 'QWEN_LOCAL_API_KEY',
+    generationConfig: { modalities: { image: true } },
+   });
+  }
+  return out;
  };
 
  const localEngineReq = (origin, apiKey, endpoint, input, signal) => new Promise((resolve, reject) => {
@@ -584,11 +607,14 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
  const probeEngineHealth = async (origin, apiKey, signal) => {
   try {
    const models = await localEngineReq(origin, apiKey, '/v1/models', null, signal);
-   const first = Array.isArray(models?.data) && models.data[0]?.id ? String(models.data[0].id) : '';
-   return { ok: true, model: first };
+   const list = Array.isArray(models?.data)
+    ? [...new Set(models.data.map((m) => (typeof m?.id === 'string' ? m.id.trim() : '')).filter(Boolean))]
+    : [];
+   return { ok: true, model: list[0] || '', models: list };
   } catch {}
   const health = await localEngineReq(origin, apiKey, '/health', null, signal);
-  return { ok: true, model: typeof health?.model === 'string' ? health.model : '' };
+  const m = typeof health?.model === 'string' ? health.model.trim() : '';
+  return { ok: true, model: m, models: m ? [m] : [] };
  };
 
  const parseSkillDesc = (raw) => {
@@ -625,7 +651,11 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
   qtcSaving.add(sid);
   try{
    const cfg=await loadBasaltConfig();
-   const providers=new Map(cfg.providers.map(p=>[p.id,p]));
+   let mergedProvs=cfg.providers;
+   if(cfg.autoSyncModels&&turns.some(t=>t&&typeof t.model==='string'&&!mergedProvs.some(p=>p.id===t.model))){
+    try{const live=await probeEngineHealth(cfg.upstreamOrigin,cfg.apiKey,AbortSignal.timeout(1800));mergedProvs=mergeLiveModels(cfg,live.models);}catch{}
+   }
+   const providers=new Map(mergedProvs.map(p=>[p.id,p]));
    if(turns.some(t=>!t||typeof t.text!=='string'||typeof t.answer!=='string'||typeof t.thought!=='string'||!Array.isArray(t.files)||t.files.length>6||!providers.has(t.model)))return fail(400,'Unsupported message or model. Nothing saved.');
    const folders=[];
    const addFolder=async p=>{
@@ -739,15 +769,20 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
   const skills = [...skillMap.entries()]
    .map(([name, v]) => ({ name, source: v.source, description: v.description }))
    .sort((a, b) => (a.source === 'User' ? -1 : 1) - (b.source === 'User' ? -1 : 1) || a.name.localeCompare(b.name));
-  const models = basaltCfg.providers.map((p) => ({
+  let live = { model: '', models: [] };
+  try { live = await probeEngineHealth(basaltCfg.upstreamOrigin, basaltCfg.apiKey, AbortSignal.timeout(1800)); } catch {}
+  const mergedProviders = mergeLiveModels(basaltCfg, live.models);
+  const models = mergedProviders.map((p) => ({
    id: p.id,
    name: String(p.name || p.id).replace(/\s*\(Basalt-Ada\)\s*$/i, ''),
    fullName: String(p.name || p.id),
    vision: p.generationConfig?.modalities?.image !== false,
   }));
   let current = '';
-  try { current = (await probeEngineHealth(basaltCfg.upstreamOrigin, basaltCfg.apiKey)).model || ''; } catch {}
-  if (!current && userSettings?.model?.name) current = userSettings.model.name;
+  if (live.model && live.models.length === 1 && models.some((m) => m.id === live.model)) current = live.model;
+  else if (userSettings?.model?.name && models.some((m) => m.id === userSettings.model.name)) current = userSettings.model.name;
+  else if (live.model && models.some((m) => m.id === live.model)) current = live.model;
+  else if (models.length) current = models[0].id;
   const defaultEffort = QTC_EFFORTS.includes(userSettings?.model?.reasoningEffort) ? userSettings.model.reasoningEffort : 'xhigh';
   const defaultApproval = QTC_MODES.includes(basaltCfg.defaultApproval) ? basaltCfg.defaultApproval : 'default';
   const workspaceCwd = typeof primaryBoundWorkspace === 'string' && primaryBoundWorkspace ? primaryBoundWorkspace : '';
@@ -781,7 +816,6 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
 
  try {
   const basaltCfg = await loadBasaltConfig();
-  const supportedModels = basaltCfg.providers.map((p) => p.id);
   const selectedSkill = typeof body.skill === 'string' ? body.skill : '';
   const effort = QTC_EFFORTS.includes(body.effort) ? body.effort : 'xhigh';
   const approval = QTC_MODES.includes(body.approval) ? body.approval : 'default';
@@ -802,17 +836,20 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
 
 
   if(attachments.some(a=>a?.kind==='file'&&!fileBytes(a)))return fail(400,'Invalid file or file exceeds 8 MiB.');
-  if (body.model && !supportedModels.includes(body.model)) return fail(400, 'Unsupported model.');
   if (rawMessage.length > 80000 || attachments.length > 6) return fail(400, 'Message or attachment count too large.');
   if (!rawMessage.trim() && attachments.length === 0) return fail(400, 'Empty message.');
 
   let activeModel = body.model || '';
+  let health = { model: '', models: [] };
   try {
-   const health = await probeEngineHealth(basaltCfg.upstreamOrigin, basaltCfg.apiKey, abort.signal);
+   health = await probeEngineHealth(basaltCfg.upstreamOrigin, basaltCfg.apiKey, abort.signal);
    if (!activeModel && health?.model) activeModel = health.model;
   } catch {
    return fail(503, 'Local model server did not respond (' + basaltCfg.upstreamOrigin + '). Check that your engine is running.');
   }
+  basaltCfg.providers = mergeLiveModels(basaltCfg, health.models);
+  const supportedModels = basaltCfg.providers.map((p) => p.id);
+  if (body.model && !supportedModels.includes(body.model)) return fail(400, 'Unsupported model.');
   if (!activeModel || !supportedModels.includes(activeModel)) activeModel = supportedModels[0];
 
   // Read saved user memories ONLY when Personalized is enabled (read-only, never modifies ~/.qwen/memories).
@@ -1118,6 +1155,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
 
    const activeBaseUrl = providersWithCaps.find((p) => p.id === activeModel)?.baseUrl || (basaltCfg.upstreamOrigin + '/v1');
    const settings = {
+    $version: 4,
     env: { QWEN_LOCAL_API_KEY: basaltCfg.apiKey },
     general: { chatRecording: false, enableAutoUpdate: false },
     privacy: { usageStatisticsEnabled: false },
@@ -1186,9 +1224,16 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     env,
     cwd,
     windowsHide: true,
-    stdio: ['pipe', 'pipe', 'ignore'],
+    stdio: ['pipe', 'pipe', 'pipe'],
    });
    runner.stdin.on('error', () => {});
+   let lastStderr = '';
+   runner.stderr?.setEncoding('utf8');
+   runner.stderr?.on('data', (chunk) => {
+    let clean = String(chunk || '');
+    if (basaltCfg.apiKey && basaltCfg.apiKey !== 'local' && basaltCfg.apiKey.length >= 4) clean = clean.replaceAll(basaltCfg.apiKey, '[redacted]');
+    lastStderr = (lastStderr + clean).slice(-1200);
+   });
 
    session = {
     id: sessionId,
@@ -1527,8 +1572,14 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
       turn.hasText = true;
       turn.emit({ text: m.result });
      }
+     const errDetail = typeof m.error === 'string'
+      ? m.error
+      : (m.error?.message || (Array.isArray(m.errors) ? m.errors.filter(Boolean).join('; ') : ''));
+     const errLines = m.is_error && !m.result && !errDetail
+      ? lastStderr.split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !/^INFO:\s*Could not find files/i.test(s)).slice(-2).join(' | ')
+      : '';
      session.runnerBusy = false;
-     turn.emit({ result: { isError: Boolean(m.is_error), text: m.result || '', usage: u, durationMs: m.duration_ms || null }, done: true });
+     turn.emit({ result: { isError: Boolean(m.is_error), text: m.result || errDetail || errLines || '', usage: u, durationMs: m.duration_ms || null }, done: true });
      session.activeTurn = null;
      turn.end();
      if (!m.is_error) void notifyTurnCompleteQ();

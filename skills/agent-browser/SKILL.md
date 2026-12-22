@@ -1,6 +1,6 @@
 ---
 name: agent-browser
-description: Browse HTTPS websites in isolated Brave: live web search, current info/prices/releases, opening URLs, inspecting links/tabs, filling forms, visual page checks and downloads. Not for local files.
+description: Browse HTTPS websites in isolated Brave: live web search, current info/prices/releases, JS-rendered or interactive pages, clicking/links/tabs, filling forms, visual page checks, and downloads. For quick lookups on a single known static URL (docs, articles, raw JSON/text), prefer web_fetch first and fall back to agent-browser if blocked or JS-rendered. Not for local files.
 ---
 
 # Agent Browser (Isolated Brave)

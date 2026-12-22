@@ -85,6 +85,9 @@ class VeilSetupApp:
         self.seven_zip_path: Path | None = None
         self.winget_path: Path | None = None
         self.detected_engines: list[dict] = []
+        self.fetched_models: list[str] = []
+        self.configured_models: list[str] = []
+        self._models_edited_manually: bool = False
         self._last_prefilled_dst: str = ''
 
         self.root.title(f'Qwen Veil Setup — Qwen Code Desktop {setup_veil.QWEN_VERSION}')
@@ -176,6 +179,7 @@ class VeilSetupApp:
         self.upstream_var = tk.StringVar(value=setup_veil.ENGINE_PRESETS[self.engine_keys[0]][1])
         self.model_var = tk.StringVar(value='')
         self.api_key_var = tk.StringVar(value='local')
+        self.auto_sync_models_var = tk.BooleanVar(value=True)
 
         self.feat_vars: dict[str, tk.BooleanVar] = {}
         for k in setup_veil.CHOICES:
@@ -352,8 +356,8 @@ class VeilSetupApp:
         self.runtime_hint = tk.Label(c2, text='', bg=CARD, fg=MUTED, font=('Segoe UI', 8), anchor='w')
         self.runtime_hint.pack(fill='x', pady=(4, 0))
 
-        # Card 3: Inference Engine & Model
-        c3 = self._mk_card(self.body, '3. Inference Engine & Model (OpenAI-Compatible)')
+        # Card 3: Inference Engine & Models
+        c3 = self._mk_card(self.body, '3. Inference Engine & Models (OpenAI-Compatible)')
         g3 = tk.Frame(c3, bg=CARD)
         g3.pack(fill='x')
         g3.columnconfigure(1, weight=1)
@@ -376,16 +380,63 @@ class VeilSetupApp:
         self.btn_fetch = self._mk_btn(u_row, 'Fetch Models', self._fetch_models_async, small=True)
         self.btn_fetch.pack(side='left', padx=(8, 0))
 
-        tk.Label(g3, text='Model ID:', bg=CARD, fg=FG, font=('Segoe UI', 9)).grid(row=2, column=0, sticky='w', pady=3, padx=(0, 8))
-        self.model_combo = ttk.Combobox(g3, textvariable=self.model_var, values=[], style='Dark.TCombobox')
-        self.model_combo.grid(row=2, column=1, sticky='ew', pady=3)
+        tk.Label(g3, text='Default Model:', bg=CARD, fg=FG, font=('Segoe UI', 9)).grid(row=2, column=0, sticky='w', pady=3, padx=(0, 8))
+        m_row = tk.Frame(g3, bg=CARD)
+        m_row.grid(row=2, column=1, sticky='ew', pady=3)
+        self.model_combo = ttk.Combobox(m_row, textvariable=self.model_var, values=[], style='Dark.TCombobox')
+        self.model_combo.pack(side='left', fill='x', expand=True)
+        self.model_combo.bind('<Return>', lambda _e: self._add_model_from_input())
+        self.model_combo.bind('<<ComboboxSelected>>', lambda _e: self._on_default_model_picked())
+        self.btn_add_model = self._mk_btn(m_row, '+ Add', self._add_model_from_input, small=True)
+        self.btn_add_model.pack(side='left', padx=(8, 0))
 
-        tk.Label(g3, text='API Key:', bg=CARD, fg=FG, font=('Segoe UI', 9)).grid(row=3, column=0, sticky='w', pady=3, padx=(0, 8))
+        tk.Label(g3, text='Model List:', bg=CARD, fg=FG, font=('Segoe UI', 9)).grid(row=3, column=0, sticky='nw', pady=3, padx=(0, 8))
+        ml_row = tk.Frame(g3, bg=CARD)
+        ml_row.grid(row=3, column=1, sticky='ew', pady=3)
+        lb_wrap = tk.Frame(ml_row, bg=FIELD, highlightbackground=BORDER, highlightthickness=1)
+        lb_wrap.pack(side='left', fill='both', expand=True)
+        self.models_listbox = tk.Listbox(
+            lb_wrap,
+            height=3,
+            bg=FIELD,
+            fg=FG,
+            selectbackground=ACCENT,
+            selectforeground=FG,
+            highlightthickness=0,
+            bd=0,
+            activestyle='none',
+            font=('Segoe UI', 9),
+        )
+        ml_sb = tk.Scrollbar(lb_wrap, orient='vertical', command=self.models_listbox.yview)
+        self.models_listbox.configure(yscrollcommand=ml_sb.set)
+        self.models_listbox.pack(side='left', fill='both', expand=True, padx=4, pady=2)
+        ml_sb.pack(side='right', fill='y')
+        self.models_listbox.bind('<Double-Button-1>', lambda _e: self._set_selected_as_default())
+
+        ml_btns = tk.Frame(ml_row, bg=CARD)
+        ml_btns.pack(side='left', padx=(8, 0), anchor='n')
+        self._mk_btn(ml_btns, 'Set Default', self._set_selected_as_default, small=True).pack(fill='x', pady=(0, 3))
+        self._mk_btn(ml_btns, 'Remove', self._remove_selected_model, small=True).pack(fill='x', pady=(0, 3))
+        self._mk_btn(ml_btns, 'Add Detected', self._add_all_detected_models, small=True).pack(fill='x')
+
+        tk.Label(g3, text='API Key:', bg=CARD, fg=FG, font=('Segoe UI', 9)).grid(row=4, column=0, sticky='w', pady=3, padx=(0, 8))
         k_row = tk.Frame(g3, bg=CARD)
-        k_row.grid(row=3, column=1, sticky='ew', pady=3)
+        k_row.grid(row=4, column=1, sticky='ew', pady=3)
         self.api_key_entry = self._mk_entry(k_row, self.api_key_var, width=22)
         self.api_key_entry.pack(side='left', ipady=3)
         tk.Label(k_row, text='Leave "local" for local servers; enter key for LAN/auth', bg=CARD, fg=MUTED, font=('Segoe UI', 8)).pack(side='left', padx=(8, 0))
+
+        tk.Checkbutton(
+            c3,
+            text='Auto-sync models from server (/v1/models) when Qwen Veil starts & in Temporary Chat',
+            variable=self.auto_sync_models_var,
+            bg=CARD,
+            fg=FG,
+            selectcolor=FIELD,
+            activebackground=CARD,
+            activeforeground=FG,
+            font=('Segoe UI', 8),
+        ).pack(anchor='w', pady=(4, 0))
         self.engine_status = tk.Label(c3, text='', bg=CARD, fg=MUTED, font=('Segoe UI', 8), anchor='w')
         self.engine_status.pack(fill='x', pady=(4, 0))
         self.remote_warn = tk.Label(c3, text='', bg=CARD, fg=WARN, font=('Segoe UI', 8), anchor='w')
@@ -403,8 +454,9 @@ class VeilSetupApp:
         core_row = tk.Frame(c4, bg=CARD)
         core_row.pack(fill='x', pady=(0, 6))
         for key, label in [
-            ('temp', 'Temporary Chat + Strict Proxy'),
-            ('browser', 'Isolated Brave Browser (agent-browser + Strict Proxy)'),
+            ('temp', 'Temporary Chat (ephemeral, no history or memory writes)'),
+            ('browser', 'Isolated Brave Browser (agent-browser web skill)'),
+            ('strict', 'Strict Tools Proxy (anyOf skill optimization — works without Brave)'),
             ('alerts', 'Permission & Completion Alerts'),
         ]:
             cb = tk.Checkbutton(
@@ -538,9 +590,107 @@ class VeilSetupApp:
         self.btn_rewind.pack(side='left', padx=(8, 0))
 
     def _on_mousewheel(self, event) -> None:
-        if event.widget is self.log_text:
+        if event.widget in (self.log_text, self.models_listbox):
             return
         self.canvas.yview_scroll(int(-1 * (event.delta / 120)), 'units')
+
+    def _render_models_list(self) -> None:
+        self.models_listbox.delete(0, 'end')
+        default_m = self.model_var.get().strip()
+        for idx, mid in enumerate(self.configured_models):
+            tag = '  (default)' if (mid == default_m or (not default_m and idx == 0)) else ''
+            self.models_listbox.insert('end', f'{mid}{tag}')
+
+    def _set_configured_models(self, models: list[str], *, preferred_default: str = '') -> None:
+        clean: list[str] = []
+        for m in models:
+            s = str(m or '').strip()
+            if s and setup_veil.MODEL_ID_RE.fullmatch(s) and s not in clean:
+                clean.append(s)
+        if preferred_default and preferred_default in clean:
+            clean.remove(preferred_default)
+            clean.insert(0, preferred_default)
+        self.configured_models = clean
+        if clean:
+            self.model_var.set(clean[0])
+        self._render_models_list()
+
+    def _on_default_model_picked(self) -> None:
+        picked = self.model_var.get().strip()
+        if not picked or not setup_veil.MODEL_ID_RE.fullmatch(picked):
+            return
+        if picked in self.configured_models:
+            self.configured_models.remove(picked)
+        self.configured_models.insert(0, picked)
+        self._models_edited_manually = True
+        self._render_models_list()
+
+    def _add_model_from_input(self) -> None:
+        raw = self.model_var.get().strip()
+        if not raw:
+            return
+        parts = [p.strip() for p in raw.split(',') if p.strip()]
+        invalid = [p for p in parts if not setup_veil.MODEL_ID_RE.fullmatch(p)]
+        if invalid:
+            messagebox.showerror('Invalid Model ID', f'Invalid model ID: {invalid[0]}')
+            return
+        added_any = False
+        for mid in parts:
+            if mid not in self.configured_models:
+                self.configured_models.append(mid)
+                added_any = True
+        self._models_edited_manually = True
+        if len(parts) == 1:
+            self.model_var.set(parts[0])
+        elif self.configured_models:
+            self.model_var.set(self.configured_models[0])
+        all_vals = list(dict.fromkeys([*self.fetched_models, *self.configured_models]))
+        self.model_combo.configure(values=all_vals)
+        self._render_models_list()
+        if added_any:
+            self.engine_status.configure(text=f'Model list updated ({len(self.configured_models)} model{"s" if len(self.configured_models) != 1 else ""})', fg=OK)
+
+    def _set_selected_as_default(self) -> None:
+        sel = self.models_listbox.curselection()
+        if not sel:
+            return
+        idx = sel[0]
+        if 0 <= idx < len(self.configured_models):
+            chosen = self.configured_models.pop(idx)
+            self.configured_models.insert(0, chosen)
+            self.model_var.set(chosen)
+            self._models_edited_manually = True
+            self._render_models_list()
+            self.models_listbox.selection_set(0)
+
+    def _remove_selected_model(self) -> None:
+        sel = self.models_listbox.curselection()
+        if not sel:
+            return
+        idx = sel[0]
+        if 0 <= idx < len(self.configured_models):
+            removed = self.configured_models.pop(idx)
+            self._models_edited_manually = True
+            if self.model_var.get().strip() == removed:
+                self.model_var.set(self.configured_models[0] if self.configured_models else '')
+            self._render_models_list()
+
+    def _add_all_detected_models(self) -> None:
+        if not self.fetched_models:
+            self._fetch_models_async()
+            return
+        for mid in self.fetched_models:
+            if mid not in self.configured_models:
+                self.configured_models.append(mid)
+        if not self.model_var.get().strip() and self.configured_models:
+            self.model_var.set(self.configured_models[0])
+        self._models_edited_manually = True
+        self._render_models_list()
+        self.engine_status.configure(text=f'Added all {len(self.fetched_models)} detected model(s)', fg=OK)
+
+    def _collect_models(self) -> list[str]:
+        typed = self.model_var.get().strip()
+        return setup_veil.normalize_models(typed or None, self.configured_models)
 
     def _append_log(self, msg: str) -> None:
         self.log_text.configure(state='normal')
@@ -621,19 +771,28 @@ class VeilSetupApp:
             self.btn_install.configure(text='Update Qwen Veil')
             self.btn_rewind.configure(state='normal' if not self.busy else 'disabled')
             self.btn_launch.configure(state='normal' if (dst / 'Start Qwen Veil.cmd').is_file() and not self.busy else 'disabled')
-            # Prefill saved engine/model once per existing destination folder
+            # Prefill saved engine/models/features once per existing destination folder
             dst_key = str(dst).lower()
             if self._last_prefilled_dst != dst_key:
                 self._last_prefilled_dst = dst_key
-                if not self.model_var.get().strip():
-                    old_m = setup_veil._read_existing_model(dst)
-                    if old_m:
-                        self.model_var.set(old_m)
+                old_models = setup_veil._read_existing_models(dst)
+                if old_models and not self._models_edited_manually:
+                    self._set_configured_models(old_models, preferred_default=old_models[0])
+                    self.model_combo.configure(values=old_models)
+                old_key = setup_veil._read_existing_api_key(dst)
+                if old_key:
+                    self.api_key_var.set(old_key)
                 old_eng = setup_veil._read_existing_engine_cfg(dst)
                 if old_eng and old_eng['engine'] in setup_veil.ENGINE_PRESETS:
                     idx = self.engine_keys.index(old_eng['engine'])
                     self.engine_label_var.set(self.engine_labels[idx])
                     self.upstream_var.set(old_eng['upstream'])
+                    self.auto_sync_models_var.set(bool(old_eng.get('autoSyncModels', True)))
+                old_feats = setup_veil._read_existing_features(dst)
+                if old_feats:
+                    for k, var in self.feat_vars.items():
+                        var.set(k in old_feats)
+                    self._update_brave_warning()
         else:
             self.dest_badge.configure(text='Fresh Install', fg=OK)
             self.btn_install.configure(text='Install Qwen Veil')
@@ -830,10 +989,17 @@ class VeilSetupApp:
             messagebox.showerror('Invalid Engine URL', str(exc))
             return
 
-        model = self.model_var.get().strip()
-        if not model:
-            messagebox.showerror('Model ID Required', 'Enter or fetch the Model ID served by your inference engine.')
+        try:
+            all_models = self._collect_models()
+        except ValueError as exc:
+            messagebox.showerror('Invalid Model ID', str(exc))
             return
+        if not all_models:
+            messagebox.showerror('Model ID Required', 'Enter or fetch at least one Model ID served by your inference engine.')
+            return
+        model = all_models[0]
+        extra_models = all_models[1:]
+        auto_sync = self.auto_sync_models_var.get()
 
         dst = Path(self.dest_var.get().strip()).expanduser().resolve()
         engine_key = self._current_engine_key()
@@ -846,7 +1012,7 @@ class VeilSetupApp:
         self._set_busy(True, 'Starting installation...')
         self.progress.configure(mode='indeterminate')
         self.progress.start(12)
-        self._append_log(f'\n=== Qwen Veil {"Update" if allow_update else "Install"} ({engine_key} @ {upstream}) ===\n')
+        self._append_log(f'\n=== Qwen Veil {"Update" if allow_update else "Install"} ({engine_key} @ {upstream}, {len(all_models)} model{"s" if len(all_models) != 1 else ""}) ===\n')
 
         def worker() -> None:
             old_out, old_err = sys.stdout, sys.stderr
@@ -881,6 +1047,8 @@ class VeilSetupApp:
                             engine=engine_key,
                             upstream=upstream,
                             api_key=api_key,
+                            extra_models=extra_models,
+                            auto_sync_models=auto_sync,
                             create_shortcut=create_sc,
                         )
                 else:
@@ -896,6 +1064,8 @@ class VeilSetupApp:
                         engine=engine_key,
                         upstream=upstream,
                         api_key=api_key,
+                        extra_models=extra_models,
+                        auto_sync_models=auto_sync,
                         create_shortcut=create_sc,
                     )
                 self.q.put(('install_done', (True, str(dst))))
@@ -1009,26 +1179,38 @@ class VeilSetupApp:
                     self.detected_engines = found
                     if found:
                         best = found[0]
-                        if not initial or not self.model_var.get().strip():
+                        if not initial or (not self.model_var.get().strip() and not self.configured_models):
                             idx = self.engine_keys.index(best['engine']) if best['engine'] in self.engine_keys else 0
                             self.engine_label_var.set(self.engine_labels[idx])
                             self.upstream_var.set(best['upstream'])
                             if best['models']:
-                                self.model_combo.configure(values=best['models'])
-                                self.model_var.set(best['models'][0])
+                                self.fetched_models = list(best['models'])
+                                self.model_combo.configure(values=self.fetched_models)
+                                if not self._models_edited_manually:
+                                    self._set_configured_models(self.fetched_models, preferred_default=self.fetched_models[0])
                         self.engine_status.configure(text=f"Detected: {best['label']} ({best['detail']})", fg=OK)
                     else:
-                        self.engine_status.configure(text='No running local server detected (pick engine & type model ID)', fg=WARN)
+                        self.engine_status.configure(text='No running local server detected (pick engine & add model ID)', fg=WARN)
                 elif kind == 'models_fetched':
                     ok, models, msg = payload
                     if ok:
                         self.engine_status.configure(text=msg, fg=OK)
                         if models:
-                            self.model_combo.configure(values=models)
-                            if self.model_var.get().strip() not in models:
-                                self.model_var.set(models[0])
+                            self.fetched_models = list(models)
+                            merged_combo = list(dict.fromkeys([*models, *self.configured_models]))
+                            self.model_combo.configure(values=merged_combo)
+                            if not self._models_edited_manually or not self.configured_models:
+                                pref = self.model_var.get().strip() if self.model_var.get().strip() in models else models[0]
+                                self._set_configured_models(models, preferred_default=pref)
+                            else:
+                                for mid in models:
+                                    if mid not in self.configured_models:
+                                        self.configured_models.append(mid)
+                                if not self.model_var.get().strip():
+                                    self.model_var.set(models[0])
+                                self._render_models_list()
                     else:
-                        self.engine_status.configure(text=f'Offline ({msg}) — you can still enter Model ID', fg=WARN)
+                        self.engine_status.configure(text=f'Offline ({msg}) — you can still type & Add Model ID(s)', fg=WARN)
                 elif kind == 'winget_done':
                     label, rc = payload
                     self.progress.stop()
@@ -1112,10 +1294,24 @@ def main() -> None:
     app = VeilSetupApp(root, smoke_test=smoke)
     if smoke:
         app._apply_preset('full')
+        assert app.feat_vars['strict'].get() and app.feat_vars['browser'].get()
         app._apply_preset('local')
+        assert app.feat_vars['strict'].get() and not app.feat_vars['browser'].get() and not app.feat_vars['temp'].get()
         app._apply_preset('temporary')
+        assert app.feat_vars['temp'].get() and app.feat_vars['strict'].get() and not app.feat_vars['browser'].get()
         app._apply_preset('skills')
+        assert app.feat_vars['browser'].get() and app.feat_vars['strict'].get()
         app._apply_preset('full')
+        app.model_var.set('model-a, model-b')
+        app._add_model_from_input()
+        assert app._collect_models() == ['model-a', 'model-b']
+        app.models_listbox.selection_set(1)
+        app._set_selected_as_default()
+        assert app._collect_models() == ['model-b', 'model-a']
+        app.models_listbox.selection_clear(0, 'end')
+        app.models_listbox.selection_set(1)
+        app._remove_selected_model()
+        assert app._collect_models() == ['model-b']
         app.engine_label_var.set(app.engine_labels[app.engine_keys.index('lmstudio')])
         app._on_engine_selected()
         assert app.upstream_var.get() == 'http://127.0.0.1:1234'

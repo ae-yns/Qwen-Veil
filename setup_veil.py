@@ -37,8 +37,14 @@ OFFICIAL_INSTALLER_SIZE = 51275351
 
 MARK = '.veil-install.json'
 LOCAL = sorted(f.parent.name for f in (SRC / 'skills').glob('local-*/SKILL.md'))
-CHOICES = ['temp', 'browser', 'alerts'] + LOCAL
-PRESETS = {'full': CHOICES, 'temporary': ['temp'], 'skills': ['browser'] + LOCAL, 'local': LOCAL}
+CHOICES = ['temp', 'browser', 'alerts', 'strict'] + LOCAL
+PRESETS = {
+    'full': CHOICES,
+    'temporary': ['temp', 'strict'],
+    'skills': ['browser', 'strict'] + LOCAL,
+    'local': ['strict'] + LOCAL,
+}
+MODEL_ID_RE = re.compile(r'[A-Za-z0-9._:/+@ -]{1,160}')
 
 ENGINE_PRESETS: dict[str, tuple[str, str]] = {
     'basalt': ('Basalt (default :8080)', 'http://127.0.0.1:8080'),
@@ -409,10 +415,10 @@ def archive(dst: Path) -> Path:
 
 def select(preset: str | None, custom: str | None) -> set[str]:
     if not preset and not custom:
-        print('1  Full Veil (Temporary Chat, all skills, Brave, alerts)')
-        print('2  Temporary Chat only')
-        print('3  All skills including Brave, no Temporary Chat or alerts')
-        print('4  Local skills only (no browser)')
+        print('1  Full Veil (Temporary Chat, all skills, Brave, Strict proxy, alerts)')
+        print('2  Temporary Chat + Strict proxy (no browser)')
+        print('3  All skills including Brave + Strict proxy (no Temporary Chat or alerts)')
+        print('4  Local skills + Strict proxy (no browser)')
         print('5  Custom selection')
         choice = input('Choose 1-5: ').strip()
         if choice in ('1', '2', '3', '4'):
@@ -426,34 +432,100 @@ def select(preset: str | None, custom: str | None) -> set[str]:
             custom = ','.join(CHOICES[int(n) - 1] for n in nums)
         else:
             raise ValueError('No installation selected')
-    items = PRESETS[preset] if preset else [x.strip() for x in custom.split(',')]
-    if not set(items) <= set(CHOICES):
+    items = PRESETS[preset] if preset else [x.strip() for x in custom.split(',') if x.strip()]
+    if not items or not set(items) <= set(CHOICES):
         raise ValueError('Choose from ' + ', '.join(CHOICES))
     print('Selected:', ', '.join(items))
     return set(items)
 
 
-def _feature_enabled(tag: str, temp: bool, browser: bool, alerts: bool) -> bool:
+def _feature_enabled(tag: str, temp: bool, browser: bool, strict: bool, alerts: bool) -> bool:
     if tag == 'always':
         return True
     if tag == 'core':
-        return temp or browser
+        return temp or browser or strict
+    if tag == 'toolbar':
+        return browser or strict
     if tag == 'temp':
         return temp
     if tag == 'browser':
         return browser
+    if tag == 'strict':
+        return strict
     if tag == 'alerts':
         return alerts
     raise ValueError(f'Unknown patch feature tag: {tag!r}')
 
 
-def _read_existing_model(dst: Path) -> str | None:
+def validate_model_id(mid: str) -> str:
+    cleaned = str(mid or '').strip()
+    if not cleaned or not MODEL_ID_RE.fullmatch(cleaned):
+        raise ValueError(f'Invalid model ID: {mid!r}. Enter a valid model ID served by your inference engine.')
+    return cleaned
+
+
+def normalize_models(primary: str | None, extra: list[str] | None = None) -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+    raw_items: list[str] = []
+    if primary:
+        raw_items.extend(part.strip() for part in str(primary).split(',') if part.strip())
+    if extra:
+        for item in extra:
+            raw_items.extend(part.strip() for part in str(item).split(',') if part.strip())
+    for item in raw_items:
+        valid = validate_model_id(item)
+        if valid not in seen:
+            seen.add(valid)
+            ordered.append(valid)
+    return ordered
+
+
+def _read_existing_models(dst: Path) -> list[str]:
     cfg = dst / 'Profile/Qwen4-Local/Basalt-Ada/settings.json'
+    defaults_path = dst / 'Profile/Qwen4-Local/Basalt-Ada/defaults.json'
+    models: list[str] = []
+    default_id = ''
+    if defaults_path.is_file():
+        try:
+            d = json.loads(defaults_path.read_text('utf8'))
+            val = (d.get('model') or {}).get('name')
+            if isinstance(val, str) and val.strip():
+                default_id = val.strip()
+        except Exception:
+            pass
+    if cfg.is_file():
+        try:
+            data = json.loads(cfg.read_text('utf8'))
+            for prov in (data.get('modelProviders') or {}).get('openai') or []:
+                mid = prov.get('id') if isinstance(prov, dict) else None
+                if isinstance(mid, str) and mid.strip() and mid.strip() not in models:
+                    models.append(mid.strip())
+        except Exception:
+            pass
+    if default_id and default_id in models:
+        models.remove(default_id)
+        models.insert(0, default_id)
+    elif default_id and not models:
+        models.append(default_id)
+    return models
+
+
+def _read_existing_model(dst: Path) -> str | None:
+    models = _read_existing_models(dst)
+    return models[0] if models else None
+
+
+def _read_existing_features(dst: Path) -> set[str] | None:
+    cfg = dst / 'features.json'
     if not cfg.is_file():
         return None
     try:
-        data = json.loads(cfg.read_text('utf8'))
-        return data['modelProviders']['openai'][0]['id']
+        items = set(json.loads(cfg.read_text('utf8')))
+        # Backwards-compat for pre-v1.0.2 installs where strict_proxy was implicit under temp/browser
+        if 'strict' not in items and (dst / 'Profile/Qwen4-Local/strict_proxy.py').is_file():
+            items.add('strict')
+        return items & set(CHOICES)
     except Exception:
         return None
 
@@ -478,8 +550,9 @@ def _read_existing_engine_cfg(dst: Path) -> dict | None:
         data = json.loads(cfg.read_text('utf8'))
         eng = str(data.get('engine', '')).strip()
         up = normalize_upstream(str(data.get('upstream', '')))
+        auto_sync = bool(data.get('autoSyncModels', True))
         if eng and up:
-            return {'engine': eng, 'upstream': up}
+            return {'engine': eng, 'upstream': up, 'autoSyncModels': auto_sync}
     except Exception:
         pass
     return None
@@ -492,6 +565,7 @@ def _patch_runtime_files(
     review_final: Path,
     temp: bool,
     browser: bool,
+    strict: bool,
     alerts: bool,
     node: Path,
 ) -> list[Path]:
@@ -499,7 +573,11 @@ def _patch_runtime_files(
     if len(patches) != 8:
         raise ValueError(f'Incomplete patch set (expected 8, found {len(patches)})')
     server_inc = (SRC / 'chat/server.inc.js').read_text('utf8')
-    client_inc = 'var VEIL_BROWSER_ENABLED=' + json.dumps(browser) + ';' + (SRC / 'chat/client.inc.js').read_text('utf8')
+    client_inc = (
+        'var VEIL_BROWSER_ENABLED=' + json.dumps(browser)
+        + ',VEIL_STRICT_ENABLED=' + json.dumps(strict) + ';'
+        + (SRC / 'chat/client.inc.js').read_text('utf8')
+    )
     patched_js: list[Path] = []
     for patch in patches:
         spec = json.loads(patch.read_text('utf8'))
@@ -511,7 +589,7 @@ def _patch_runtime_files(
             continue
         if name.startswith(('session-', 'chunk-I5DM')) and not temp:
             continue
-        if name.startswith(('server-', 'acpAgent-')) and not (temp or browser):
+        if name.startswith(('server-', 'acpAgent-')) and not (temp or browser or strict):
             continue
         target = app / key
         data = target.read_bytes()
@@ -524,7 +602,7 @@ def _patch_runtime_files(
                 off, cnt, txt = entry
                 norm.append((off, cnt, txt, 'always'))
         for offset, count, text, tag in sorted(norm, key=lambda e: e[0], reverse=True):
-            if not _feature_enabled(tag, temp, browser, alerts):
+            if not _feature_enabled(tag, temp, browser, strict, alerts):
                 continue
             if offset < 0 or count < 0 or offset + count > len(data):
                 raise ValueError(f'Patch offset out of bounds in {key}: offset={offset}, count={count}, size={len(data)}')
@@ -543,10 +621,17 @@ def _patch_runtime_files(
     return patched_js
 
 
-def _verify_staged(stage: Path, final_dst: Path, features: set[str], expected_upstream: str) -> None:
+def _verify_staged(
+    stage: Path,
+    final_dst: Path,
+    features: set[str],
+    expected_upstream: str,
+    expected_models: list[str] | None = None,
+) -> None:
     """Validate every patched file, Python module, and feature invariant inside staging before swap."""
     temp = 'temp' in features
     browser = 'browser' in features
+    strict = 'strict' in features
     alerts = 'alerts' in features
     q = stage / 'Profile/.qwen'
     root = stage / 'Profile/Qwen4-Local'
@@ -557,7 +642,7 @@ def _verify_staged(stage: Path, final_dst: Path, features: set[str], expected_up
     if ui_cfg.get('browser') not in ('auto', 'brave', 'edge') or not isinstance(ui_cfg.get('offlineLock'), bool):
         raise ValueError('Invalid ui.json in staging')
     eng_cfg = json.loads((stage / 'engine.json').read_text('utf8'))
-    if eng_cfg.get('upstream') != expected_upstream or not eng_cfg.get('engine'):
+    if eng_cfg.get('upstream') != expected_upstream or not eng_cfg.get('engine') or not isinstance(eng_cfg.get('autoSyncModels'), bool):
         raise ValueError('Invalid engine.json in staging')
     expected_skills = (set(LOCAL) & features) | ({'agent-browser'} if browser else set())
     actual_skills = {f.parent.name for f in q.glob('skills/*/SKILL.md')}
@@ -596,19 +681,30 @@ def _verify_staged(stage: Path, final_dst: Path, features: set[str], expected_up
     js = (stage / 'App/qwen-code/lib/web-shell/assets' / m_js.group(1)).read_text('utf8')
     if ('onClick:showLocalTemporaryChat' in js) != temp:
         raise ValueError('Temporary Chat button patch check failed in staging')
-    if ('.jsx(LocalBrowserPermControl,' in js) != browser:
-        raise ValueError('Brave permission control patch check failed in staging')
-    if (root / 'strict_proxy.py').is_file() != (temp or browser):
+    if ('.jsx(LocalBrowserPermControl,' in js) != (browser or strict):
+        raise ValueError('Toolbar browser/strict control patch check failed in staging')
+    if temp or browser or strict:
+        if ('VEIL_BROWSER_ENABLED=true' in js) != browser:
+            raise ValueError('VEIL_BROWSER_ENABLED flag mismatch in staged bundle')
+        if ('VEIL_STRICT_ENABLED=true' in js) != strict:
+            raise ValueError('VEIL_STRICT_ENABLED flag mismatch in staged bundle')
+    if (root / 'strict_proxy.py').is_file() != strict:
         raise ValueError('strict_proxy.py presence mismatch in staging')
     bset = json.loads((root / 'Basalt-Ada/settings.json').read_text('utf8'))
-    expected_base = 'http://127.0.0.1:18083/v1' if (temp or browser) else f'{expected_upstream}/v1'
-    if bset['modelProviders']['openai'][0]['baseUrl'] != expected_base:
-        raise ValueError(f'Model provider baseUrl mismatch in staging: {bset["modelProviders"]["openai"][0]["baseUrl"]} != {expected_base}')
-    if temp or browser:
+    provs = bset['modelProviders']['openai']
+    if not provs:
+        raise ValueError('Missing OpenAI model providers in staging')
+    expected_base = 'http://127.0.0.1:18083/v1' if strict else f'{expected_upstream}/v1'
+    for prov in provs:
+        if prov['baseUrl'] != expected_base:
+            raise ValueError(f'Model provider baseUrl mismatch in staging: {prov["baseUrl"]} != {expected_base}')
+    if expected_models is not None and [p['id'] for p in provs] != expected_models:
+        raise ValueError(f'Configured model list mismatch in staging: {[p["id"] for p in provs]} != {expected_models}')
+    if strict:
         if 'data-qwen-strict-tools-btn' not in js:
             raise ValueError('Strict toggle button missing from staged bundle')
     py_files = [stage / 'Veil.py']
-    if temp or browser:
+    if strict:
         py_files.append(root / 'strict_proxy.py')
     if temp:
         py_files.append(root / 'DocumentTools/temporary_extract.py')
@@ -697,11 +793,13 @@ def build(
     engine: str | None = None,
     upstream: str | None = None,
     api_key: str | None = None,
+    extra_models: list[str] | None = None,
+    auto_sync_models: bool | None = None,
     create_shortcut: bool = False,
     allow_missing_brave: bool = False,
 ) -> Path | None:
     """Stage, patch, verify in a disposable temp folder, and atomically promote into dst."""
-    temp, browser, alerts = [k in features for k in ('temp', 'browser', 'alerts')]
+    temp, browser, alerts, strict = [k in features for k in ('temp', 'browser', 'alerts', 'strict')]
     if dst.is_symlink() or (hasattr(dst, 'is_junction') and dst.is_junction()):
         raise ValueError('Destination must not be a symlink or junction.')
     if dst.is_relative_to(runtime) or dst.is_relative_to(SRC):
@@ -711,12 +809,14 @@ def build(
     existing_ui: dict | None = None
     existing_eng: dict | None = None
     existing_key: str | None = None
+    existing_models: list[str] = []
     if updating:
         if not allow_update:
             raise ValueError('Destination already exists. Use --update to replace safely via staging, or choose a new folder.')
         validate_veil_dir(dst)
-        if not model:
-            model = _read_existing_model(dst)
+        existing_models = _read_existing_models(dst)
+        if not model and existing_models:
+            model = existing_models[0]
         existing_ui = _read_existing_ui_cfg(dst)
         existing_eng = _read_existing_engine_cfg(dst)
         existing_key = _read_existing_api_key(dst)
@@ -742,10 +842,18 @@ def build(
     else:
         final_upstream = ENGINE_PRESETS[final_engine][1]
 
+    final_auto_sync = (
+        bool(auto_sync_models)
+        if auto_sync_models is not None
+        else (bool(existing_eng.get('autoSyncModels', True)) if existing_eng else True)
+    )
     final_api_key = (api_key if api_key is not None else (existing_key or 'local')).strip() or 'local'
 
-    if not model or not re.fullmatch(r'[A-Za-z0-9._:/+@ -]{1,160}', model):
+    carry_extra = extra_models if extra_models is not None else (existing_models if updating else None)
+    final_models = normalize_models(model, carry_extra)
+    if not final_models:
         raise ValueError('Enter the model ID served by your local inference engine.')
+    primary_model = final_models[0]
 
     if install_deps and not allow_missing_brave:
         if (browser or final_ui_browser == 'brave') and not find_brave():
@@ -781,7 +889,7 @@ def build(
         config(stage / MARK, dict(veil=1, root=str(dst)))
         config(stage / 'features.json', sorted(features))
         config(stage / 'ui.json', dict(browser=final_ui_browser, offlineLock=bool(final_offline_lock)))
-        config(stage / 'engine.json', dict(engine=final_engine, upstream=final_upstream))
+        config(stage / 'engine.json', dict(engine=final_engine, upstream=final_upstream, autoSyncModels=final_auto_sync))
 
         app = stage / 'App/qwen-code'
         profile = stage / 'Profile'
@@ -801,7 +909,7 @@ def build(
         (app / 'checksums.json').write_bytes(raw)
 
         print('Applying Qwen Veil patches and verifying JavaScript syntax...', flush=True)
-        _patch_runtime_files(app, files, final_py, final_review, temp, browser, alerts, node)
+        _patch_runtime_files(app, files, final_py, final_review, temp, browser, strict, alerts, node)
 
         for folder in (stage / 'Workspace', stage / 'Conversations', profile / 'AppData/Local/Temp', profile / 'AppData/Roaming'):
             folder.mkdir(parents=True, exist_ok=True)
@@ -838,7 +946,7 @@ def build(
             {
                 '$version': 4,
                 'hooks': {key: [dict(hooks=[hook])] for key in ('Stop', 'Notification', 'PermissionRequest') if alerts},
-                'model': dict(name=model),
+                'model': dict(name=primary_model),
             },
         )
         if alerts:
@@ -851,28 +959,42 @@ def build(
                         for i in range(5500)
                     )
                 )
-        if temp or browser:
+        if strict:
             copy(SRC / 'chat/strict_proxy.py', root / 'strict_proxy.py')
             write(root / 'STRICT_TOOLS', 'on\n')
-        provider = dict(
-            id=model,
-            name=model,
-            baseUrl='http://127.0.0.1:18083/v1' if (temp or browser) else f'{final_upstream}/v1',
-            envKey='QWEN_LOCAL_API_KEY',
-            generationConfig=dict(modalities=dict(image=True)),
-        )
+        provider_base_url = 'http://127.0.0.1:18083/v1' if strict else f'{final_upstream}/v1'
+        providers = [
+            dict(
+                id=mid,
+                name=mid,
+                baseUrl=provider_base_url,
+                envKey='QWEN_LOCAL_API_KEY',
+                generationConfig=dict(
+                    contextWindowSize=131072,
+                    timeout=600000,
+                    streamIdleTimeoutMs=120000,
+                    maxRetries=3,
+                    modalities=dict(image=True),
+                ),
+            )
+            for mid in final_models
+        ]
         config(
             root / 'Basalt-Ada/settings.json',
-            dict(
-                env=dict(QWEN_LOCAL_API_KEY=final_api_key),
-                modelProviders=dict(openai=[provider]),
-                security=dict(auth=dict(selectedType='openai')),
-                telemetry=dict(enabled=False),
-                privacy=dict(usageStatisticsEnabled=False),
-                general=dict(enableAutoUpdate=False),
-            ),
+            {
+                '$version': 4,
+                'env': dict(QWEN_LOCAL_API_KEY=final_api_key),
+                'modelProviders': dict(openai=providers),
+                'model': dict(name=primary_model),
+                'security': dict(auth=dict(selectedType='openai')),
+                'telemetry': dict(enabled=False),
+                'privacy': dict(usageStatisticsEnabled=False),
+                'general': dict(enableAutoUpdate=False),
+                'tools': dict(approvalMode='default'),
+                'omni': dict(enabled=True),
+            },
         )
-        config(root / 'Basalt-Ada/defaults.json', {'$version': 4, 'model': dict(name=model)})
+        config(root / 'Basalt-Ada/defaults.json', {'$version': 4, 'model': dict(name=primary_model)})
 
         if install_deps:
             print('Creating isolated Python environment and installing selected packages...', flush=True)
@@ -902,7 +1024,7 @@ def build(
         )
 
         # Full validation BEFORE touching dst!
-        _verify_staged(stage, dst, features, final_upstream)
+        _verify_staged(stage, dst, features, final_upstream, final_models)
         print('Staging verification passed. Promoting atomically...', flush=True)
 
         if updating:
@@ -947,7 +1069,8 @@ def build(
         if create_shortcut:
             create_desktop_shortcut(dst)
 
-        print(f'Ready: {dst}  (engine: {final_engine} @ {final_upstream}, model: {model})', flush=True)
+        models_note = f'{primary_model} (+{len(final_models) - 1} more)' if len(final_models) > 1 else primary_model
+        print(f'Ready: {dst}  (engine: {final_engine} @ {final_upstream}, models: {models_note})', flush=True)
         return backup
     except BaseException:
         if stage.exists():
@@ -961,11 +1084,13 @@ def _interactive_choose_engine_and_model(
     engine: str | None,
     upstream: str | None,
     model: str | None,
+    extra_models: list[str] | None,
     api_key: str | None,
-) -> tuple[str, str, str, str]:
+) -> tuple[str, str, str, list[str], str]:
     detected = probe_local_engines(timeout=0.5)
     existing_eng = _read_existing_engine_cfg(dst) if updating else None
-    existing_model = _read_existing_model(dst) if updating else None
+    existing_models = _read_existing_models(dst) if updating else []
+    existing_model = existing_models[0] if existing_models else None
     existing_key = _read_existing_api_key(dst) if updating else None
 
     if not engine and not upstream:
@@ -1002,26 +1127,38 @@ def _interactive_choose_engine_and_model(
         else:
             api_key = existing_key or 'local'
 
+    collected_extra: list[str] = list(extra_models or [])
     if not model:
         ok, models, _ = fetch_models(upstream, api_key=api_key, timeout=1.2)
         if ok and models:
             print(f'\nModels reported by {upstream}:')
             for i, m in enumerate(models[:12], 1):
                 print(f'  {i}  {m}')
-            ans = input(f'Pick 1-{min(len(models), 12)}, type a model ID, or press Enter for [{models[0]}]: ').strip()
+            ans = input(f'Pick default 1-{min(len(models), 12)}, type a model ID, or press Enter for [{models[0]}]: ').strip()
             if not ans:
                 model = models[0]
             elif ans.isdigit() and 1 <= int(ans) <= min(len(models), 12):
                 model = models[int(ans) - 1]
             else:
                 model = ans
+            if len(models) > 1 and not collected_extra:
+                add_all = input(f'Include all {len(models)} server models in the model switcher? [Y/n] (Enter=Y): ').strip().lower()
+                if add_all != 'n':
+                    collected_extra.extend(models)
         elif existing_model:
-            ans = input(f'Model ID (Enter to keep [{existing_model}]): ').strip()
+            ans = input(f'Default model ID (Enter to keep [{existing_model}]): ').strip()
             model = ans or existing_model
+            if not collected_extra and len(existing_models) > 1:
+                collected_extra.extend(existing_models)
         else:
-            model = input(f'Model ID served by {engine} ({upstream}): ').strip()
+            model = input(f'Default model ID served by {engine} ({upstream}): ').strip()
 
-    return engine, upstream, model, api_key
+    if not extra_models:
+        more = input('Additional model IDs (comma-separated, Enter to skip): ').strip()
+        if more:
+            collected_extra.extend(x.strip() for x in more.split(',') if x.strip())
+
+    return engine, upstream, model, collected_extra, api_key
 
 
 def main() -> None:
@@ -1035,7 +1172,9 @@ def main() -> None:
     p.add_argument('--engine', choices=list(ENGINE_PRESETS), help='Inference engine preset')
     p.add_argument('--upstream', help='OpenAI-compatible server base URL (e.g. http://127.0.0.1:8080)')
     p.add_argument('--api-key', help='Optional API key (defaults to "local")')
-    p.add_argument('--model', help='Model ID served by your engine (defaults to existing model on --update)')
+    p.add_argument('--model', help='Default model ID served by your engine (defaults to existing model on --update)')
+    p.add_argument('--models', help='Comma-separated additional model IDs to include in the model switcher')
+    p.add_argument('--no-auto-sync-models', action='store_true', help='Disable automatic /v1/models sync on launch and in Temporary Chat')
     p.add_argument('--update', action='store_true', help='Safely update an existing Veil installation via disposable staging + atomic swap')
     p.add_argument('--no-keep-backup', action='store_true', help='Remove the timestamped backup after successful --update and data carry-forward')
     p.add_argument('--ui-browser', choices=['auto', 'brave', 'edge'], help='UI host browser (default: auto = Brave if installed, else Edge)')
@@ -1066,6 +1205,7 @@ def main() -> None:
 
     ui_browser: str | None = a.ui_browser
     offline_ui_lock: bool | None = False if a.no_offline_ui_lock else None
+    auto_sync_models: bool | None = False if a.no_auto_sync_models else None
     create_sc = bool(a.shortcut)
     if interactive and ui_browser is None:
         brave_tag = 'Brave detected' if find_brave() else 'Brave not installed -> Edge'
@@ -1078,15 +1218,17 @@ def main() -> None:
         sc_ans = input('Create a Desktop shortcut (Qwen Veil)? [Y/n] (Enter=Y): ').strip().lower()
         create_sc = sc_ans != 'n'
 
+    cli_extra_models = [x.strip() for x in a.models.split(',') if x.strip()] if a.models else None
     updating = a.update and dst.exists()
     if interactive:
-        engine, upstream, model, api_key = _interactive_choose_engine_and_model(
-            dst, updating, a.engine, a.upstream, a.model, a.api_key
+        engine, upstream, model, extra_models, api_key = _interactive_choose_engine_and_model(
+            dst, updating, a.engine, a.upstream, a.model, cli_extra_models, a.api_key
         )
     else:
         engine = a.engine
         upstream = a.upstream
         model = a.model
+        extra_models = cli_extra_models
         api_key = a.api_key
         if not model and not (updating and _read_existing_model(dst)):
             model = input('Model ID served by your engine: ').strip()
@@ -1133,6 +1275,8 @@ def main() -> None:
                     engine=engine,
                     upstream=upstream,
                     api_key=api_key,
+                    extra_models=extra_models,
+                    auto_sync_models=auto_sync_models,
                     create_shortcut=create_sc,
                     allow_missing_brave=a.allow_missing_brave,
                 )
@@ -1149,6 +1293,8 @@ def main() -> None:
                 engine=engine,
                 upstream=upstream,
                 api_key=api_key,
+                extra_models=extra_models,
+                auto_sync_models=auto_sync_models,
                 create_shortcut=create_sc,
                 allow_missing_brave=a.allow_missing_brave,
             )

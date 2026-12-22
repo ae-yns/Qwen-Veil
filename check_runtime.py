@@ -137,6 +137,10 @@ def _run_with_runtime(runtime: Path, args: argparse.Namespace) -> int:
         cmd += ['--api-key', args.api_key]
     if args.model:
         cmd += ['--model', args.model]
+    if args.models:
+        cmd += ['--models', args.models]
+    if args.no_auto_sync_models:
+        cmd.append('--no-auto-sync-models')
     if args.shortcut:
         cmd.append('--shortcut')
     if args.allow_missing_brave:
@@ -160,7 +164,9 @@ def main() -> None:
     ap.add_argument('--engine', choices=list(setup_veil.ENGINE_PRESETS), help='Inference engine preset')
     ap.add_argument('--upstream', help='OpenAI-compatible server base URL')
     ap.add_argument('--api-key', help='Optional API key (defaults to "local")')
-    ap.add_argument('--model', help='Model ID served by your engine')
+    ap.add_argument('--model', help='Default model ID served by your engine')
+    ap.add_argument('--models', help='Comma-separated additional model IDs to include in the model switcher')
+    ap.add_argument('--no-auto-sync-models', action='store_true', help='Disable automatic /v1/models sync on launch and in Temporary Chat')
     ap.add_argument('--update', action='store_true', help='Stage in temp dir and atomically replace existing Veil install')
     ap.add_argument('--no-keep-backup', action='store_true', help='Remove timestamped backup after verified swap')
     ap.add_argument('--ui-browser', choices=['auto', 'brave', 'edge'], help='UI host browser (default: auto = Brave if installed, else Edge)')

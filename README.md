@@ -10,10 +10,10 @@ Veil installs into its own isolated working copy (`%LOCALAPPDATA%\Qwen Veil` by 
 
 ## What's included
 
-- **All-in-One Setup Wizard (`Qwen-Veil-Setup.cmd`):** Single native Windows GUI installer (with full CLI mode) that checks **Brave** and **7-Zip** upfront (with 1-click `winget` install buttons), auto-detects running local model servers and fetches `/v1/models`, optionally downloads and SHA-256-verifies the official **Qwen Code Desktop `0.30.9`** release directly from `QwenLM/qwen-code` GitHub Releases (never executing the `.exe`), stages and validates every file atomically, and creates a Desktop shortcut.
-- **Multi-Engine Support (`engine.json`):** Works out of the box with **Basalt (`:8080`)**, **Basalt-Ada (`:18082`)**, **Strata (`:8080`)**, **LM Studio (`:1234`)**, **llama.cpp / llama-server (`:8080`)**, **Ollama (`:11434`)**, **vLLM (`:8000`)**, or any custom OpenAI-compatible endpoint.
-- **Temporary Chat (`temp`):** Ephemeral chats with no history or memory writes, `Unpersonalized` / `Personalized` toggle, No-tools attachment extraction (`pypdf`, `openpyxl`, `defusedxml`), and optional one-click save to Normal Chat.
-- **Strict `anyOf` Tool Proxy (`Strict: ON` default):** Loopback OpenAI-compatible proxy (`chat/strict_proxy.py` on `127.0.0.1:18083` → your configured engine) with dual-rendered parameter descriptions, mutually exclusive `skill` routing, up to 4 parallel file calls, automatic compatibility retry for servers that reject `chat_template_kwargs`, and live mid-run **Strict: ON / OFF** switching. Measured at **`194/209 (92.8%)`** across the isolated tool-calling matrix (`100%` on skill routing and file ops) on **Qwen4-35B-A3B (`Q4_K_XL`)**. See [BENCHMARKS.md](BENCHMARKS.md).
+- **All-in-One Setup Wizard (`Qwen-Veil-Setup.cmd`):** Single native Windows GUI installer (with full CLI mode) that checks **Brave** and **7-Zip** upfront (with 1-click `winget` install buttons), auto-detects running local model servers, lets you configure a default model plus multiple additional models (with `/v1/models` auto-sync), optionally downloads and SHA-256-verifies the official **Qwen Code Desktop `0.30.9`** release directly from `QwenLM/qwen-code` GitHub Releases (never executing the `.exe`), stages and validates every file atomically, and creates a Desktop shortcut.
+- **Multi-Engine & Multi-Model Support (`engine.json`):** Works out of the box with **Basalt (`:8080`)**, **Basalt-Ada (`:18082`)**, **Strata (`:8080`)**, **LM Studio (`:1234`)**, **llama.cpp / llama-server (`:8080`)**, **Ollama (`:11434`)**, **vLLM (`:8000`)**, or any custom local/LAN OpenAI-compatible endpoint. Add multiple models during setup or anytime via `[M] Models` in the Veil console, and optionally auto-sync newly loaded models from `/v1/models` on startup and in Temporary Chat.
+- **Temporary Chat (`temp`):** Ephemeral chats with no history or memory writes, `Unpersonalized` / `Personalized` toggle, No-tools attachment extraction (`pypdf`, `openpyxl`, `defusedxml`), live model refresh, and optional one-click save to Normal Chat.
+- **Strict `anyOf` Tool Proxy (`strict`, `Strict: ON` default):** Standalone loopback OpenAI-compatible proxy (`chat/strict_proxy.py` on `127.0.0.1:18083` -> your configured engine) that works **with or without Brave / `agent-browser`**. Dual-renders parameter descriptions, splits `skill` routing cleanly, batches up to 4 parallel file calls, automatically retries without `chat_template_kwargs` if an engine returns HTTP `400`, and supports live mid-run **Strict: ON / OFF** switching. Measured at **`194/209 (92.8%)`** across the isolated tool-calling matrix (`100%` on skill routing and file ops) on **Qwen4-35B-A3B (`Q4_K_XL`)**. See [BENCHMARKS.md](BENCHMARKS.md).
 - **12 Tuned Skills (`skills/`):** 11 offline local workflows for documents, OCR, LaTeX, data, math, charts, and ML, plus 1 isolated web-browsing skill (`agent-browser`).
 - **Isolated Brave Browser (`browser`):** Dedicated `BraveProfile` separate from your daily browser, per-action permission controls (`Ask to download`, `Auto-save OFF`), and a code-level `VEIL_BROWSER_AGENT=1` guard preventing the model from changing browser permissions or launching raw CDP.
 - **Native Permission & Completion Alerts (`alerts`):** Windows notification helper and generated chime tone with live `[A]` toggle and `[T]` preview, using `windowsHide` hook patching (`patches/chunk-2YUZS2JD.js.json`) so `0.30.9` hooks never flash CMD/Terminal windows (including on Python 3.13.0 venvs).
@@ -56,11 +56,11 @@ No model weights or upstream Qwen binaries are bundled in this repository. Durin
 2. Double-click **`Qwen-Veil-Setup.cmd`** to open the native Windows Setup wizard:
    - Check the **Environment Checks** bar (install **Brave** / **7-Zip** in one click if missing).
    - Pick your **Qwen Code `0.30.9` runtime source** (existing clean install, 1-click official GitHub download, or browse a local `.exe`/folder).
-   - Select your **Inference Engine** (or click **Auto-Detect Running**) and pick your model from the `/v1/models` dropdown.
-   - Check which features and local skills to include (or pick a quick preset: **Full Veil**, **Temporary Chat**, **All Skills**, **Local Only**).
+   - Select your **Inference Engine** (or click **Auto-Detect Running**), fetch models from `/v1/models`, and choose your default model plus any additional models to include in the model switcher.
+   - Check which features and local skills to include (or pick a quick preset: **Full Veil**, **Temporary Chat**, **All Skills**, **Local Only**). **Strict Tools Proxy (`strict`)** is independent and works even if you skip Isolated Brave / `agent-browser`.
    - Click **Install Qwen Veil** (or **Update Qwen Veil** if already installed).
 3. Start your local model server, then launch **Qwen Veil** from your Desktop shortcut (or `%LOCALAPPDATA%\Qwen Veil\Start Qwen Veil.cmd`).
-   - Keep the console window open: **`O`** reopens the UI window, **`S`** toggles strict `anyOf` tool mode (when `temp` or `browser` is installed), **`T`** previews alerts / **`A`** toggles alerts (when `alerts` is installed), and **`Q`** stops Veil cleanly.
+   - Keep the console window open: **`O`** reopens the UI window, **`M`** manages/syncs configured models, **`S`** toggles strict `anyOf` tool mode (when `strict` is installed), **`T`** previews alerts / **`A`** toggles alerts (when `alerts` is installed), and **`Q`** stops Veil cleanly.
 
 <p align="center">
   <img src="docs/screenshots/setup-wizard.png" alt="Qwen Veil Setup Wizard" width="760">
@@ -68,11 +68,11 @@ No model weights or upstream Qwen binaries are bundled in this repository. Durin
 
 | Preset | What it installs |
 |---|---|
-| `full` | Temporary Chat, Isolated Brave (`agent-browser`), all 11 local skills, strict proxy, and alerts |
-| `temporary` | Temporary Chat, attachment readers, and strict proxy |
-| `skills` | All 11 local skills, `agent-browser` with Brave controls, and strict proxy |
-| `local` | All 11 offline local skills without browser integration |
-| *(custom)* | Any combination of the 14 components (`temp`, `browser`, `alerts`, and each `local-*` skill) |
+| `full` | Temporary Chat, Isolated Brave (`agent-browser`), all 11 local skills, Strict Tools Proxy, and alerts |
+| `temporary` | Temporary Chat, attachment readers, and Strict Tools Proxy (no Brave required) |
+| `skills` | All 11 local skills, `agent-browser` with Brave controls, and Strict Tools Proxy |
+| `local` | All 11 offline local skills and Strict Tools Proxy without browser integration |
+| *(custom)* | Any combination of the 15 components (`temp`, `browser`, `alerts`, `strict`, and each `local-*` skill) |
 
 ### Command line
 
@@ -80,9 +80,9 @@ No model weights or upstream Qwen binaries are bundled in this repository. Durin
 
 ```powershell
 .\Qwen-Veil-Setup.cmd --preset full --engine basalt --model my-model --download-runtime --shortcut
-.\Qwen-Veil-Setup.cmd --preset full --engine lmstudio --model my-model
-.\Qwen-Veil-Setup.cmd --preset temporary --engine strata --model my-model
-.\Qwen-Veil-Setup.cmd --components temp,local-pdf,alerts --engine ollama --model qwen3:32b --dest "C:\Qwen-Veil-Test"
+.\Qwen-Veil-Setup.cmd --preset full --engine lmstudio --model model-a --models model-b,model-c
+.\Qwen-Veil-Setup.cmd --preset local --engine strata --model my-model
+.\Qwen-Veil-Setup.cmd --components temp,strict,local-pdf,alerts --engine ollama --model qwen3:32b --models qwen3:14b --dest "C:\Qwen-Veil-Test"
 .\Qwen-Veil-Setup.cmd update --installer "$env:USERPROFILE\Downloads\Qwen-Code-Desktop_0.30.9_x64-setup.exe"
 .\Qwen-Veil-Setup.cmd check --runtime "$env:USERPROFILE\Downloads\Qwen-Code-Desktop_0.30.9_x64-setup.exe"
 .\Qwen-Veil-Setup.cmd rewind --dest "C:\Qwen-Veil-Test"
@@ -90,12 +90,13 @@ No model weights or upstream Qwen binaries are bundled in this repository. Durin
 
 Useful CLI flags:
 - `--engine {basalt,basalt-ada,strata,lmstudio,llama-cpp,ollama,vllm,custom}` and `--upstream <url>`: choose any OpenAI-compatible endpoint (`--api-key <key>` defaults to `"local"`).
+- `--model <id>` and `--models <id1,id2>`: set your default model and include additional models in the model switcher (`--no-auto-sync-models` disables automatic `/v1/models` syncing on startup and in Temporary Chat).
 - `--download-runtime`: downloads official `Qwen-Code-Desktop_0.30.9_x64-setup.exe` from `QwenLM/qwen-code` GitHub Releases, verifies SHA-256, and extracts `runtime\qwen-code\*` via 7-Zip without running the `.exe`.
 - `--runtime <dir-or-exe>`: use a clean runtime folder or local NSIS `.exe` directly.
 - `--ui-browser {auto,brave,edge}` and `--no-offline-ui-lock`: configure the isolated UI window (stored in `ui.json`).
 - `--shortcut` / `--no-shortcut`: control Desktop shortcut (`Qwen Veil.lnk`) creation.
 
-**Disposable staging & atomic updates:** Every install and `--update` stages, verifies all 4,231 SHA-256 hashes, applies patches, syntax-checks JS/Python, and validates feature invariants inside a temporary folder on the same volume first. If any check fails, staging is discarded and your existing install is untouched. On `--update`, your previous folder moves to a timestamped `.backup-*` directory while carrying forward `Conversations`, `Workspace`, `Window`/`Window-UI`, `ui.json`, `engine.json`, `STRICT_TOOLS`, `Notifications.enabled`, and your configured model ID.
+**Disposable staging & atomic updates:** Every install and `--update` stages, verifies all 4,231 SHA-256 hashes, applies patches, syntax-checks JS/Python, and validates feature invariants inside a temporary folder on the same volume first. If any check fails, staging is discarded and your existing install is untouched. On `--update`, your previous folder moves to a timestamped `.backup-*` directory while carrying forward `Conversations`, `Workspace`, `Window`/`Window-UI`, `ui.json`, `engine.json`, `STRICT_TOOLS`, `Notifications.enabled`, and your configured models.
 
 ### Optional Windows Firewall helper (opt-in, Admin)
 
@@ -103,7 +104,7 @@ Standalone `Veil.py` runs without admin rights and locks its Brave/Edge UI windo
 
 ## Strict tool mode (`anyOf`, default ON)
 
-When `temp` or `browser` is installed, Veil runs `chat/strict_proxy.py` on `127.0.0.1:18083` (forwarding to your configured engine in `engine.json`) with **`Strict: ON` by default**:
+When `strict` is installed (included by default in all presets, with or without Brave / `agent-browser`), Veil runs `chat/strict_proxy.py` on `127.0.0.1:18083` (forwarding to your configured engine in `engine.json`) with **`Strict: ON` by default**:
 - Dynamically converts incoming OpenAI `tools` (including any custom skills or MCP tools you add) into constrained `anyOf` JSON schemas with dual-rendered parameter descriptions.
 - Splits `skill` into mutually exclusive modes (`query_skills`, `load_skill`, gated `run_skill_args`), batches up to 4 independent file reads/writes, caps `skill` and shell calls at 1 per turn, retries without `chat_template_kwargs` if an engine returns HTTP `400`, and streams plain chat unconstrained on `{"calls": []}`.
 - Click **Strict: ON / OFF** in the chat bar or press **`S`** in the console anytime, even mid-run (takes effect on the next model call for both Normal Chat and Temporary Chat). State is saved in `Profile\Qwen4-Local\STRICT_TOOLS`.

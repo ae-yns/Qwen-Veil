@@ -117,6 +117,7 @@ if (typeof window !== 'undefined' && !window.__qwenBrowserPermFocusBound) {
 }
 
 function LocalBrowserPermControl({ btnClass }) {
+ if (!VEIL_BROWSER_ENABLED && !VEIL_STRICT_ENABLED) return null;
  const [st, setSt] = VEIL_REACT.useState(() => ({ ...getQwenBrowserPermState() }));
  const [strictSt, setStrictSt] = VEIL_REACT.useState(() => ({ ...getQwenStrictToolsState() }));
  const [open, setOpen] = VEIL_REACT.useState(false);
@@ -129,17 +130,21 @@ function LocalBrowserPermControl({ btnClass }) {
   const onStrict = (next) => setStrictSt(next);
   const listeners = getQwenBrowserPermListeners();
   const sListeners = getQwenStrictToolsListeners();
-  listeners.add(onUpdate);
-  sListeners.add(onStrict);
+  if (VEIL_BROWSER_ENABLED) listeners.add(onUpdate);
+  if (VEIL_STRICT_ENABLED) sListeners.add(onStrict);
   let cancelled = false;
   (async () => {
    for (let k = 0; !localTemporaryClient && k < 40 && !cancelled; k++) await new Promise((r) => setTimeout(r, 150));
    if (!cancelled && localTemporaryClient) {
-    await qwenBrowserPermCall('status');
-    await qwenStrictToolsCall('status');
+    if (VEIL_BROWSER_ENABLED) await qwenBrowserPermCall('status');
+    if (VEIL_STRICT_ENABLED) await qwenStrictToolsCall('status');
    }
   })();
-  return () => { cancelled = true; listeners.delete(onUpdate); sListeners.delete(onStrict); };
+  return () => {
+   cancelled = true;
+   if (VEIL_BROWSER_ENABLED) listeners.delete(onUpdate);
+   if (VEIL_STRICT_ENABLED) sListeners.delete(onStrict);
+  };
  }, []);
 
  VEIL_REACT.useEffect(() => {
@@ -252,7 +257,7 @@ function LocalBrowserPermControl({ btnClass }) {
 
  return VEIL_JSX.jsxs(VEIL_JSX.Fragment, {
   children: [
-   VEIL_JSX.jsxs('button', {
+   VEIL_BROWSER_ENABLED ? VEIL_JSX.jsxs('button', {
     ref: btnRef,
     type: 'button',
     className: btnClass || '',
@@ -269,19 +274,19 @@ function LocalBrowserPermControl({ btnClass }) {
     onMouseDown: (ev) => ev.preventDefault(),
     onClick: toggleMenu,
     children: [globeIcon, VEIL_JSX.jsx('span', { children: formatBrowserPermShort(st.mode) }), chevIcon],
-   }),
-   VEIL_JSX.jsx('button',{type:'button',className:btnClass||'',role:'switch','aria-checked':!!st.autoSave,
+   }) : null,
+   VEIL_BROWSER_ENABLED ? VEIL_JSX.jsx('button',{type:'button',className:btnClass||'',role:'switch','aria-checked':!!st.autoSave,
     title:'Auto-save supported downloads without asking. Defaults to Downloads. The model may choose any writable local directory.',
     style:{whiteSpace:'nowrap',color:st.autoSave?'var(--destructive,#ef4444)':undefined},
     onMouseDown:e=>e.preventDefault(),onClick:()=>void changeAutoSave(),
-    children:st.autoSave?'Auto-save ON':'Auto-save OFF'}),
-   VEIL_JSX.jsx('button',{type:'button',className:btnClass||'',role:'switch','aria-checked':!!strictSt.enabled,
+    children:st.autoSave?'Auto-save ON':'Auto-save OFF'}) : null,
+   VEIL_STRICT_ENABLED ? VEIL_JSX.jsx('button',{type:'button',className:btnClass||'',role:'switch','aria-checked':!!strictSt.enabled,
     'data-qwen-strict-tools-btn':'true',
     title:'Strict tool mode (anyOf): always toggleable, including mid-run. Takes effect on the next model call.',
     style:{whiteSpace:'nowrap',color:strictSt.enabled?'#86efac':undefined,fontWeight:strictSt.enabled?500:undefined},
     onMouseDown:e=>e.preventDefault(),onClick:()=>void changeStrictTools(),
-    children:strictSt.enabled?'Strict: ON':'Strict: OFF'}),
-   popover,
+    children:strictSt.enabled?'Strict: ON':'Strict: OFF'}) : null,
+   VEIL_BROWSER_ENABLED ? popover : null,
   ],
  });
 }
@@ -302,6 +307,7 @@ function notifyQwenStrictTools() {
  for (const fn of [...getQwenStrictToolsListeners()]) { try { fn(snap); } catch {} }
 }
 function qwenStrictToolsCall(action = 'status') {
+ if (!VEIL_STRICT_ENABLED) return Promise.resolve({ enabled: false });
  const work = () => qwenStrictToolsRun(action);
  return qwenStrictToolsChain = (qwenStrictToolsChain || Promise.resolve()).then(work, work);
 }
@@ -339,7 +345,7 @@ async function changeStrictTools() {
   notifyQwenStrictTools();
  }
 }
-if (typeof window !== 'undefined' && !window.__qwenStrictToolsFocusBound) {
+if (VEIL_STRICT_ENABLED && typeof window !== 'undefined' && !window.__qwenStrictToolsFocusBound) {
  window.__qwenStrictToolsFocusBound = true;
  window.addEventListener('focus', () => { void qwenStrictToolsCall('status'); });
 }
@@ -857,6 +863,7 @@ function showLocalTemporaryChat() {
  autoBtn.onclick=()=>void changeAutoSave();
  // Strict tool mode (anyOf) toggle — NEVER disabled during a run!
  const strictBtn = el('button', tbLeft, 'qtc-tool-btn');
+ if (!VEIL_STRICT_ENABLED) strictBtn.remove();
  strictBtn.type = 'button';
  strictBtn.setAttribute('role', 'switch');
  strictBtn.setAttribute('data-qwen-strict-tools-btn', 'true');
@@ -1198,7 +1205,19 @@ function showLocalTemporaryChat() {
 
  // Model & Reasoning Popover (exact Qwen Code BHn layout: Models + Thinking switch + Low/High/Extra High)
  modelBtn.onclick = () => openPopover(modelBtn, (pop) => {
-  el('div', pop, 'qtc-pop-section', 'Model');
+  const mHdr = el('div', pop, 'qtc-pop-section');
+  mHdr.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px';
+  el('span', mHdr, '', 'Model');
+  const mRef = el('button', mHdr, '', 'Refresh');
+  mRef.type = 'button';
+  mRef.style.cssText = 'border:none;background:transparent;color:var(--agent-blue-300,#93c5fd);font:500 11px var(--font-sans,system-ui,sans-serif);cursor:pointer;padding:0;text-transform:none;letter-spacing:0';
+  mRef.onclick = async (ev) => {
+   ev.stopPropagation();
+   mRef.textContent = '…';
+   await loadCatalog();
+   closePopover();
+   showToast(`Models refreshed (${state.models.length})`);
+  };
   for (const m of state.models) {
    const item = el('button', pop, 'qtc-pop-item qtc-compact');
    item.type = 'button';
@@ -2416,18 +2435,18 @@ ${existing}` : existing) : (item.text || '');
  // Initial render & load catalog from server
  const onBravePermChange = () => renderBravePermBtn();
  const onStrictToolsChange = () => renderStrictBtn();
- getQwenBrowserPermListeners().add(onBravePermChange);
- getQwenStrictToolsListeners().add(onStrictToolsChange);
+ if (VEIL_BROWSER_ENABLED) getQwenBrowserPermListeners().add(onBravePermChange);
+ if (VEIL_STRICT_ENABLED) getQwenStrictToolsListeners().add(onStrictToolsChange);
  renderModeBtn();
- renderBravePermBtn();
- renderStrictBtn();
+ if (VEIL_BROWSER_ENABLED) renderBravePermBtn();
+ if (VEIL_STRICT_ENABLED) renderStrictBtn();
  renderModelBtn();
  renderWsBtn();
  renderSkillBtn();
  renderMemoryState();
  updateSendBtn();
- void qwenBrowserPermCall('status');
- void qwenStrictToolsCall('status');
+ if (VEIL_BROWSER_ENABLED) void qwenBrowserPermCall('status');
+ if (VEIL_STRICT_ENABLED) void qwenStrictToolsCall('status');
 
  const loadCatalog = async () => {
   try {
@@ -2438,6 +2457,7 @@ ${existing}` : existing) : (item.text || '');
    if (Array.isArray(info.skills)) state.skills = info.skills;
    if (Array.isArray(info.workspaces)) state.workspaces = info.workspaces;
    if (info.current && state.models.some((m) => m.id === info.current)) state.model = info.current;
+   else if (state.models.length && (!state.model || !state.models.some((m) => m.id === state.model))) state.model = state.models[0].id;
    if (info.defaultEffort && (info.defaultEffort === 'off' || EFFORT_MODES.some((e) => e.id === info.defaultEffort))) {
     state.effort = info.defaultEffort;
     if (info.defaultEffort !== 'off') state.lastOnEffort = info.defaultEffort;
