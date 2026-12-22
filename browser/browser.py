@@ -73,7 +73,7 @@ def start():
         next_full.unlink(missing_ok=True)
     (profile/'Default/Preferences').write_bytes((root/'privacy.json').read_bytes())
     (profile/'Local State').write_text(json.dumps({'brave':{'p3a':{'enabled':False},'stats':{'reporting_enabled':False}},'user_experience_metrics':{'reporting_enabled':False}}))
-    sp.Popen([brave,'--user-data-dir='+str(profile),'--disable-quic','--force-webrtc-ip-handling-policy=disable_non_proxied_udp','--disable-backgrounding-occluded-windows','--disable-renderer-backgrounding','--remote-debugging-port=0','--no-first-run','--no-default-browser-check','about:blank'],stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+    sp.Popen([brave,'--user-data-dir='+str(profile),'--disable-blink-features=AutomationControlled','--disable-quic','--force-webrtc-ip-handling-policy=disable_non_proxied_udp','--disable-backgrounding-occluded-windows','--disable-renderer-backgrounding','--remote-debugging-port=0','--no-first-run','--no-default-browser-check','about:blank'],stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
     for i in range(60):
         time.sleep(.25)
         if endpoint():break
