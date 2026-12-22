@@ -95,6 +95,7 @@ Useful CLI flags:
 - `--download-runtime`: downloads official `Qwen-Code-Desktop_0.30.9_x64-setup.exe` from `QwenLM/qwen-code` GitHub Releases, verifies SHA-256, and extracts `qwen-code-desktop.exe` and `runtime\qwen-code\*` via 7-Zip without running the `.exe`.
 - `--runtime <dir-or-exe>`: use a clean runtime folder or local NSIS `.exe` directly.
 - `--ui-browser {webview2,auto,brave,edge}` and `--no-offline-ui-lock`: configure the isolated UI window (default `webview2` native desktop; stored in `ui.json`).
+- Isolated Brave allows cookies for `challenges.cloudflare.com` by default and clears cookies on exit. Uncheck the exception in Setup or pass `--no-cloudflare-cookie-exception` to skip it.
 - `--shortcut` / `--no-shortcut`: control Desktop shortcut (`Qwen Veil.lnk`) creation.
 
 **Disposable staging & atomic updates:** Every install and `--update` stages, verifies all 4,231 SHA-256 hashes, applies patches, syntax-checks JS/Python, and validates feature invariants inside a temporary folder on the same volume first. If any check fails, staging is discarded and your existing install is untouched. On `--update`, any lingering background processes inside the target Veil folder are stopped automatically, and your previous folder moves to a timestamped `.backup-*` directory while carrying forward `Conversations`, `Workspace`, `Window-WV2`/`Window`/`Window-UI`, `ui.json`, `engine.json`, `STRICT_TOOLS`, `Notifications.enabled`, and your configured models.

@@ -13,6 +13,20 @@
   "credentials_enable_service": false,
   "profile": {
     "cookie_controls_mode": 1,
+    "content_settings": {
+      "exceptions": {
+        "cookie_controls": {
+          "https://challenges.cloudflare.com,*": {
+            "setting": 1
+          }
+        },
+        "cookies": {
+          "https://challenges.cloudflare.com,*": {
+            "setting": 1
+          }
+        }
+      }
+    },
     "password_manager_enabled": false
   }
 }

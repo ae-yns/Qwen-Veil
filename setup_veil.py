@@ -910,6 +910,7 @@ def build(
     stage_parent: Path | None = None,
     ui_browser: str | None = None,
     offline_ui_lock: bool | None = None,
+    cloudflare_cookie_exception: bool = True,
     engine: str | None = None,
     upstream: str | None = None,
     api_key: str | None = None,
@@ -1049,6 +1050,13 @@ def build(
                 'package.json package-lock.json privacy.json session_memory.py site_guard.py vision.py'
             ).split():
                 copy(SRC / 'browser' / name, br / name)
+            if not cloudflare_cookie_exception:
+                privacy_path = br / 'privacy.json'
+                privacy = json.loads(privacy_path.read_text(encoding='utf8'))
+                exceptions = privacy['profile']['content_settings']['exceptions']
+                for category in ('cookies', 'cookie_controls'):
+                    exceptions[category].pop('https://challenges.cloudflare.com,*', None)
+                config(privacy_path, privacy)
             copy(SRC / 'skills/agent-browser/SKILL.md', q / 'skills/agent-browser/SKILL.md')
         if alerts:
             copy(SRC / 'alerts' / stage_review.name, stage_review)
@@ -1309,6 +1317,7 @@ def main() -> None:
     p.add_argument('--no-keep-backup', action='store_true', help='Remove the timestamped backup after successful --update and data carry-forward')
     p.add_argument('--ui-browser', choices=list(UI_BROWSER_CHOICES), help='UI window host (default: webview2 = native desktop window; fallback auto/brave/edge)')
     p.add_argument('--no-offline-ui-lock', action='store_true', help='Disable the default non-loopback network/DNS block on the UI window')
+    p.add_argument('--no-cloudflare-cookie-exception', action='store_true', help='Skip the Cloudflare challenge cookie exception in Isolated Brave')
     p.add_argument('--shortcut', action='store_true', help='Create a Desktop shortcut (Qwen Veil.lnk)')
     p.add_argument('--no-shortcut', action='store_true', help='Skip creating a Desktop shortcut')
     p.add_argument('--allow-missing-brave', action='store_true', help='Proceed even if Brave browser is not detected')
@@ -1335,6 +1344,7 @@ def main() -> None:
 
     ui_browser: str | None = a.ui_browser
     offline_ui_lock: bool | None = False if a.no_offline_ui_lock else None
+    cloudflare_cookie_exception = not a.no_cloudflare_cookie_exception
     auto_sync_models: bool | None = False if a.no_auto_sync_models else None
     create_sc = bool(a.shortcut)
     if interactive and ui_browser is None:
@@ -1344,6 +1354,9 @@ def main() -> None:
     if interactive and offline_ui_lock is None:
         lock_ans = input('Keep UI window strictly offline / loopback-only? [Y/n] (Enter=Y): ').strip().lower()
         offline_ui_lock = lock_ans != 'n'
+    if interactive and 'browser' in features and cloudflare_cookie_exception:
+        cookie_ans = input('Allow cookies for challenges.cloudflare.com in Isolated Brave? [Y/n] (Enter=Y): ').strip().lower()
+        cloudflare_cookie_exception = cookie_ans not in ('n', 'no')
     if interactive and not a.shortcut and not a.no_shortcut:
         sc_ans = input('Create a Desktop shortcut (Qwen Veil)? [Y/n] (Enter=Y): ').strip().lower()
         create_sc = sc_ans != 'n'
@@ -1402,6 +1415,7 @@ def main() -> None:
                     keep_backup=not a.no_keep_backup,
                     ui_browser=ui_browser,
                     offline_ui_lock=offline_ui_lock,
+                    cloudflare_cookie_exception=cloudflare_cookie_exception,
                     engine=engine,
                     upstream=upstream,
                     api_key=api_key,
@@ -1420,6 +1434,7 @@ def main() -> None:
                 keep_backup=not a.no_keep_backup,
                 ui_browser=ui_browser,
                 offline_ui_lock=offline_ui_lock,
+                cloudflare_cookie_exception=cloudflare_cookie_exception,
                 engine=engine,
                 upstream=upstream,
                 api_key=api_key,

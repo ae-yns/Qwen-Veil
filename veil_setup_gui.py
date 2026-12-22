@@ -188,6 +188,7 @@ class VeilSetupApp:
 
         self.ui_browser_var = tk.StringVar(value='Native Desktop (WebView2 — default)')
         self.offline_lock_var = tk.BooleanVar(value=True)
+        self.cloudflare_cookie_exception_var = tk.BooleanVar(value=True)
         self.shortcut_var = tk.BooleanVar(value=True)
         self.keep_backup_var = tk.BooleanVar(value=True)
         self.status_var = tk.StringVar(value='Ready')
@@ -536,6 +537,17 @@ class VeilSetupApp:
             activeforeground=FG,
             font=('Segoe UI', 9),
         ).pack(anchor='w', pady=(2, 0))
+        tk.Checkbutton(
+            c5,
+            text='Allow cookies for challenges.cloudflare.com in Isolated Brave',
+            variable=self.cloudflare_cookie_exception_var,
+            bg=CARD,
+            fg=FG,
+            selectcolor=FIELD,
+            activebackground=CARD,
+            activeforeground=FG,
+            font=('Segoe UI', 9),
+        ).pack(anchor='w')
         tk.Checkbutton(
             c5,
             text='Create Desktop shortcut (Qwen Veil)',
@@ -1029,6 +1041,7 @@ class VeilSetupApp:
         allow_update = dst.exists()
         keep_backup = self.keep_backup_var.get()
         offline_lock = self.offline_lock_var.get()
+        cloudflare_cookie_exception = self.cloudflare_cookie_exception_var.get()
         create_sc = self.shortcut_var.get()
 
         self._set_busy(True, 'Starting installation...')
@@ -1066,6 +1079,7 @@ class VeilSetupApp:
                             keep_backup=keep_backup,
                             ui_browser=ui_br,
                             offline_ui_lock=offline_lock,
+                            cloudflare_cookie_exception=cloudflare_cookie_exception,
                             engine=engine_key,
                             upstream=upstream,
                             api_key=api_key,
@@ -1083,6 +1097,7 @@ class VeilSetupApp:
                         keep_backup=keep_backup,
                         ui_browser=ui_br,
                         offline_ui_lock=offline_lock,
+                        cloudflare_cookie_exception=cloudflare_cookie_exception,
                         engine=engine_key,
                         upstream=upstream,
                         api_key=api_key,
