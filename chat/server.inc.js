@@ -475,8 +475,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
  const notifyPopupQ = async (kind) => {
   try {
    if (!(await notificationsEnabledQ())) return;
-   const exe = (await fsQ.stat(reviewPyW).then(st => st.isFile()).catch(() => false)) ? reviewPyW : reviewPy;
-   const p = cp.spawn(exe, ['-x', reviewScript, 'popup', kind], {
+   const p = cp.spawn(reviewPy, ['-x', reviewScript, 'popup', kind], {
     windowsHide: true,
     stdio: 'ignore',
    });

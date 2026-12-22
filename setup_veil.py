@@ -561,14 +561,14 @@ def _verify_staged(stage: Path, final_dst: Path, features: set[str], expected_up
         raise ValueError('Alert hook registration mismatch in staging')
     if alerts:
         hooks = json.loads((q / 'settings.json').read_text('utf8'))['hooks']
-        final_pyw_s = str(final_dst / 'Profile/Qwen4-Local/venv/Scripts/pythonw.exe')
+        final_py_s = str(final_dst / 'Profile/Qwen4-Local/venv/Scripts/python.exe')
         final_rev_s = str(final_dst / 'Profile/.qwen/qwen-review-v4.py')
         for evt in ('Notification', 'PermissionRequest', 'Stop'):
             entries = hooks.get(evt, [])
             if len(entries) != 1 or len(entries[0].get('hooks', [])) != 1:
                 raise ValueError(f'Missing {evt} hook in staging')
             h = entries[0]['hooks'][0]
-            if h.get('command') != final_pyw_s or h.get('args') != ['-x', final_rev_s, 'hook']:
+            if h.get('command') != final_py_s or h.get('args') != ['-x', final_rev_s, 'hook']:
                 raise ValueError(f'Unexpected {evt} hook path in staging')
         if not (q / 'qwen-alert-chime.wav').is_file():
             raise ValueError('Missing qwen-alert-chime.wav in staging')
@@ -761,7 +761,6 @@ def build(
     final_root = dst / 'Profile/Qwen4-Local'
     final_q = dst / 'Profile/.qwen'
     final_py = final_root / 'venv/Scripts/python.exe'
-    final_pyw = final_root / 'venv/Scripts/pythonw.exe'
     final_review = final_q / 'qwen-review-v4.py'
 
     backup: Path | None = None
@@ -821,7 +820,7 @@ def build(
             )
         for skill in features.intersection(LOCAL):
             copy(SRC / 'skills' / skill / 'SKILL.md', q / 'skills' / skill / 'SKILL.md')
-        hook = dict(type='command', command=str(final_pyw), args=['-x', str(final_review), 'hook'], timeout=35)
+        hook = dict(type='command', command=str(final_py), args=['-x', str(final_review), 'hook'], timeout=35)
         config(
             q / 'settings.json',
             {
