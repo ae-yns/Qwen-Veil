@@ -822,12 +822,18 @@ def make_handler(state: StrictProxyState):
                     return
                 return self._send_json(200, make_tool_calls_completion(model_name, tool_calls, usage))
 
-            # Empty calls == [] -> unconstrained streaming text reply!
+            # Empty calls == [] -> unconstrained streaming reply.
+            # After a tool result, keep native tools enabled so a thinking follow-up never leaks raw <tool_call> XML text.
             state.inc('anyof_empty')
             reply_payload = dict(payload)
-            if not state.fallback_keep_tools:
+            after_tool = bool(messages) and str((messages[-1] or {}).get('role', '')).lower() == 'tool'
+            if not state.fallback_keep_tools and not after_tool:
                 reply_payload.pop('tools', None)
                 reply_payload.pop('tool_choice', None)
+                reply_payload['messages'] = _merge_system_addendum(
+                    messages,
+                    'Respond directly in plain text to the user. Never output <tool_call> tags or XML tool markup.',
+                )
             reply_bytes = json.dumps(reply_payload, ensure_ascii=False).encode('utf8')
             return self._forward_raw('POST', self.path, reply_bytes, req_headers, is_stream)
 
