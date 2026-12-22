@@ -15,6 +15,13 @@ All tests ran against a local OpenAI-compatible Basalt `0.10.0` server running *
 
 Metrics show `passed/total (%)` and model-decision latency `p50 / p95` (excluding external OS/tool execution time).
 
+Suites (`EXP_` = isolated experiment suite):
+- **`EXP_SKILL` (72):** Skill routing across all 12 skills (`load_skill`, `query_skills` for listing/search, `run_skill_args` for explicit args, and plain-chat/no-skill turns).
+- **`EXP_BROWSER` (59):** Allowed isolated Brave subcommands vs. refusing forbidden commands (`enable`/`disable`/`test`, `brave://`, `file://`, `--cdp`, raw `agent-browser.exe`).
+- **`EXP_DOC` (42, `separate5`):** Document creation across 5 separate format tools (choosing the right format tool + accurate arguments).
+- **`EXP_FILES` (24):** Local `read_file` / `write_file` operations (including parallel batches) without misrouting to skills.
+- **`EXP_LONGCTX` (~5.7k, 12):** Tool vs. plain-chat routing inside a ~5.7k-token multi-turn conversation history.
+
 | Suite | Native `tools` (`nothink`) | GBNF 1-call (rejected) | `strict_proxy.py` (no param desc) | **`strict_proxy.py` dual-render (`anyOf`)** | Tuned benchmark `anyOf` + gate |
 |---|---|---|---|---|---|
 | **EXP_SKILL** (72) | `64/72 (88.9%)`<br>`1.03s / 2.27s` | `64/72 (88.9%)`<br>`1.20s / 2.88s` | `72/72 (100.0%)`<br>`0.98s / 2.63s` | **`72/72 (100.0%)`**<br>`1.01s / 3.01s` | `72/72 (100.0%)`<br>`0.89s / 1.41s` |
