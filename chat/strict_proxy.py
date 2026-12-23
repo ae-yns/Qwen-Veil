@@ -315,6 +315,21 @@ class LeakedToolCallFilter:
                         self._update_md_state(block)
                         emit_parts.append(block)
                     continue
+                # Instant bailout for plain prose mentioning <tool_call> without backticks
+                # (e.g., "When a model outputs <tool_call> without closing tags...").
+                after_open = self.capture_buf[len(TOOL_CALL_OPEN):].lstrip()
+                if after_open and not (
+                    after_open.startswith('{')
+                    or after_open.startswith('<function=')
+                    or '<function='.startswith(after_open)
+                ):
+                    flushed = self.capture_buf
+                    self.capture_buf = ''
+                    self.capturing = False
+                    self._update_md_state(TOOL_CALL_OPEN)
+                    emit_parts.append(TOOL_CALL_OPEN)
+                    data = flushed[len(TOOL_CALL_OPEN):]
+                    continue
                 # Safety cap: never buffer unbounded text if a model forgot </tool_call>
                 if len(self.capture_buf) > 65536:
                     flushed = self.capture_buf
