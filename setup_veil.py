@@ -87,6 +87,110 @@ def copy(path: Path, target: Path) -> None:
     shutil.copyfile(path, target)
 
 
+def _copy_tree_fast(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    ignore_names: set[str] | frozenset[str] = frozenset(),
+    workers: int = 8,
+) -> None:
+    """Copy a directory tree using pre-created folders and parallel file copies."""
+    if not src_dir.is_dir():
+        return
+    file_pairs: list[tuple[Path, Path]] = []
+    dirs_to_make: list[Path] = [dst_dir]
+    for cur_root, dirnames, filenames in os.walk(src_dir):
+        if ignore_names:
+            dirnames[:] = [d for d in dirnames if d not in ignore_names]
+        cur_p = Path(cur_root)
+        rel = cur_p.relative_to(src_dir)
+        out_dir = dst_dir / rel if rel != Path('.') else dst_dir
+        dirs_to_make.append(out_dir)
+        for fn in filenames:
+            if ignore_names and fn in ignore_names:
+                continue
+            sp = cur_p / fn
+            if sp.is_symlink() and not sp.exists():
+                continue
+            file_pairs.append((sp, out_dir / fn))
+    for d in dict.fromkeys(dirs_to_make):
+        d.mkdir(parents=True, exist_ok=True)
+    if not file_pairs:
+        return
+    if len(file_pairs) < 16 or workers <= 1:
+        for sp, dp in file_pairs:
+            shutil.copyfile(sp, dp)
+        return
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for _ in pool.map(lambda pair: shutil.copyfile(pair[0], pair[1]), file_pairs):
+            pass
+
+
+def _can_reuse_venv(dst: Path, packages: list[str]) -> bool:
+    """Return True if an existing Veil venv uses the same Python and already has every pinned package."""
+    venv_dir = dst / 'Profile/Qwen4-Local/venv'
+    py_exe = venv_dir / 'Scripts/python.exe'
+    if not py_exe.is_file():
+        return False
+    marker = venv_dir / '.veil-deps.json'
+    if marker.is_file():
+        try:
+            meta = json.loads(marker.read_text('utf8'))
+            if (
+                meta.get('basePrefix') == sys.base_prefix
+                and meta.get('version') == sys.version
+                and set(packages) <= set(meta.get('packages') or [])
+            ):
+                return True
+        except (OSError, ValueError):
+            pass
+    # Fallback for older Veil installs created before .veil-deps.json existed
+    cfg = venv_dir / 'pyvenv.cfg'
+    if not cfg.is_file():
+        return False
+    try:
+        cfg_txt = cfg.read_text('utf8', errors='ignore')
+        home_line = next((ln for ln in cfg_txt.splitlines() if ln.lower().startswith('home') and '=' in ln), '')
+        if not home_line or Path(home_line.split('=', 1)[1].strip()).resolve() != Path(sys.base_prefix).resolve():
+            return False
+    except OSError:
+        return False
+    if not packages:
+        return True
+    reqs = [(p.split('==', 1)[0], p.split('==', 1)[1]) for p in packages if '==' in p]
+    probe = (
+        'import importlib.metadata as m, json, sys; '
+        'reqs = json.loads(sys.argv[1]); '
+        'ok = all(m.version(n) == v for n, v in reqs); '
+        'raise SystemExit(0 if ok else 1)'
+    )
+    try:
+        res = subprocess.run(
+            [str(py_exe), '-I', '-c', probe, json.dumps(reqs)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _can_reuse_npm(dst: Path) -> bool:
+    """Return True if existing Browser/node_modules matches the locked package-lock.json and has agent-browser.exe."""
+    old_br = dst / 'Profile/Qwen4-Local/Browser'
+    old_lock = old_br / 'package-lock.json'
+    cur_lock = SRC / 'browser/package-lock.json'
+    exe = old_br / 'node_modules/@agent-browser/cli-win32-x64-msvc/bin/agent-browser.exe'
+    if not (old_lock.is_file() and cur_lock.is_file() and exe.is_file()):
+        return False
+    try:
+        return old_lock.read_bytes() == cur_lock.read_bytes()
+    except OSError:
+        return False
+
+
 def run(*args, **kwargs) -> None:
     if os.name == 'nt' and 'creationflags' not in kwargs:
         kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -838,6 +942,7 @@ def _patch_runtime_files(
             if fp.edits
         ]
 
+    js_to_check: list[tuple[Path, bytes]] = []
     for key, norm in file_specs:
         if key not in files:
             raise ValueError(f'Patch target missing from release manifest: {key}')
@@ -855,11 +960,21 @@ def _patch_runtime_files(
             data = data[:offset] + text.encode('utf8') + data[offset + count:]
         if key.endswith('.js'):
             data += b'\n/* Modified by Qwen Veil. See THIRD_PARTY.md. */\n'
-            run(str(node), '--input-type=module', '--check', input=data)
+            js_to_check.append((target, data))
             patched_js.append(target)
         else:
             data += b'\n<!-- Modified by Qwen Veil -->\n'
-        target.write_bytes(data)
+            target.write_bytes(data)
+
+    def _check_and_write_js(pair: tuple[Path, bytes]) -> None:
+        tgt, buf = pair
+        run(str(node), '--input-type=module', '--check', input=buf)
+        tgt.write_bytes(buf)
+
+    if js_to_check:
+        with ThreadPoolExecutor(max_workers=min(4, len(js_to_check))) as pool:
+            for _ in pool.map(_check_and_write_js, js_to_check):
+                pass
 
     # Verify dynamically resolved helper chunks actually export callable functions in Node
     if temp and plan.server_chunks.get('tokens') and plan.server_chunks.get('thresholds'):
@@ -1210,13 +1325,13 @@ _QWEN_EPHEMERAL_ITEMS = {
     'qwen-review-v4.py',
     'qwen-alert-chime.wav',
 }
-_BROWSER_LOCK_IGNORE = shutil.ignore_patterns(
+_BROWSER_LOCK_NAMES = frozenset({
     'SingletonLock',
     'SingletonSocket',
     'SingletonCookie',
     'lockfile',
     'LOCK',
-)
+})
 
 
 def _carry_forward_user_data(backup: Path, dst: Path) -> None:
@@ -1224,18 +1339,12 @@ def _carry_forward_user_data(backup: Path, dst: Path) -> None:
     for rel in ('Conversations', 'Workspace'):
         src_dir = backup / rel
         if src_dir.is_dir():
-            shutil.copytree(src_dir, dst / rel, dirs_exist_ok=True, ignore_dangling_symlinks=True)
+            _copy_tree_fast(src_dir, dst / rel)
 
     for rel in ('Window', 'Window-UI', 'Window-WV2', 'Profile/AppData/Roaming/com.alibaba.qwen-code'):
         src_dir = backup / rel
         if src_dir.is_dir():
-            shutil.copytree(
-                src_dir,
-                dst / rel,
-                dirs_exist_ok=True,
-                ignore=_BROWSER_LOCK_IGNORE,
-                ignore_dangling_symlinks=True,
-            )
+            _copy_tree_fast(src_dir, dst / rel, ignore_names=_BROWSER_LOCK_NAMES)
 
     # Carry forward all Qwen user data in Profile/.qwen (projects, conversations, sessions,
     # memories, QWEN.md, file-history, artifacts, tasks, teams, extensions, future user dirs)
@@ -1252,7 +1361,7 @@ def _carry_forward_user_data(backup: Path, dst: Path) -> None:
                 continue
             target = new_qwen / name
             if entry.is_dir():
-                shutil.copytree(entry, target, dirs_exist_ok=True, ignore_dangling_symlinks=True)
+                _copy_tree_fast(entry, target)
             elif entry.is_file():
                 copy(entry, target)
 
@@ -1267,7 +1376,7 @@ def _carry_forward_user_data(backup: Path, dst: Path) -> None:
                 if target_skill.exists():
                     continue
                 if entry.is_dir():
-                    shutil.copytree(entry, target_skill, dirs_exist_ok=True, ignore_dangling_symlinks=True)
+                    _copy_tree_fast(entry, target_skill)
                 elif entry.is_file():
                     copy(entry, target_skill)
 
@@ -1300,12 +1409,10 @@ def _carry_forward_user_data(backup: Path, dst: Path) -> None:
     if (dst / 'Profile/Qwen4-Local/Browser').is_dir():
         old_brave_prof = backup / 'Profile/Qwen4-Local/Browser/BraveProfile'
         if old_brave_prof.is_dir():
-            shutil.copytree(
+            _copy_tree_fast(
                 old_brave_prof,
                 dst / 'Profile/Qwen4-Local/Browser/BraveProfile',
-                dirs_exist_ok=True,
-                ignore=_BROWSER_LOCK_IGNORE,
-                ignore_dangling_symlinks=True,
+                ignore_names=_BROWSER_LOCK_NAMES,
             )
         for fname in ('AUTO_SAVE', 'FULL_ACCESS', 'DESTINATION'):
             src_file = backup / 'Profile/Qwen4-Local/Browser' / fname
@@ -1524,11 +1631,22 @@ def build(
         node = app / 'node/node.exe'
 
         print(f'Verifying and copying {len(files)} stock runtime files...', flush=True)
-        for key, digest in files.items():
-            target = app / key
-            copy(runtime / key, target)
-            if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
+        for parent_dir in {(app / k).parent for k in files}:
+            parent_dir.mkdir(parents=True, exist_ok=True)
+
+        def _copy_verified_file(item: tuple[str, str]) -> None:
+            key, digest = item
+            src_file = runtime / key
+            if not src_file.is_file():
+                raise ValueError('Missing release file: ' + key)
+            buf = src_file.read_bytes()
+            if hashlib.sha256(buf).hexdigest() != digest:
                 raise ValueError('Not a clean release file: ' + key)
+            (app / key).write_bytes(buf)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for _ in pool.map(_copy_verified_file, files.items()):
+                pass
         (app / 'checksums.json').write_bytes(raw)
         if desktop_exe_src:
             copy(desktop_exe_src, stage / 'App/qwen-code-desktop.exe')
@@ -1630,27 +1748,69 @@ def build(
         config(root / 'Basalt-Ada/defaults.json', {'$version': 4, 'model': dict(name=primary_model)})
 
         if install_deps:
-            print('Creating isolated Python environment and installing selected packages...', flush=True)
-            run(sys.executable, '-I', '-m', 'venv', str(root / 'venv'))
             packages = ['websocket-client==1.8.0'] if browser else []
             if temp:
                 packages.extend(['pypdf==7.4.2', 'openpyxl==3.1.5', 'et-xmlfile==2.0.0', 'defusedxml==0.7.1'])
-            if packages:
-                run(str(stage_py), '-I', '-m', 'pip', 'install', '--disable-pip-version-check', '--only-binary=:all:', *packages)
-            if browser:
-                print('Installing locked agent-browser npm package...', flush=True)
-                run(
-                    str(node),
-                    str(app / 'node/node_modules/npm/bin/npm-cli.js'),
-                    'ci',
-                    '--ignore-scripts',
-                    '--no-audit',
-                    '--no-fund',
-                    cwd=br,
+            reuse_venv = updating and _can_reuse_venv(dst, packages)
+            reuse_npm = updating and browser and _can_reuse_npm(dst)
+
+            def _setup_python_env() -> None:
+                if reuse_venv:
+                    print('Reusing verified Python environment from existing install...', flush=True)
+                    _copy_tree_fast(dst / 'Profile/Qwen4-Local/venv', root / 'venv')
+                else:
+                    print('Creating isolated Python environment and installing selected packages...', flush=True)
+                    venv_args = [sys.executable, '-I', '-m', 'venv']
+                    if not packages:
+                        venv_args.append('--without-pip')
+                    venv_args.append(str(root / 'venv'))
+                    run(*venv_args)
+                    if packages:
+                        run(
+                            str(stage_py),
+                            '-I',
+                            '-m',
+                            'pip',
+                            'install',
+                            '--no-input',
+                            '--disable-pip-version-check',
+                            '--only-binary=:all:',
+                            *packages,
+                        )
+                    _rewrite_pyvenv_cfg(stage, dst)
+                config(
+                    root / 'venv/.veil-deps.json',
+                    dict(basePrefix=sys.base_prefix, version=sys.version, packages=sorted(packages)),
                 )
+
+            def _setup_browser_npm() -> None:
+                if not browser:
+                    return
+                if reuse_npm:
+                    print('Reusing verified agent-browser npm packages from existing install...', flush=True)
+                    _copy_tree_fast(dst / 'Profile/Qwen4-Local/Browser/node_modules', br / 'node_modules')
+                else:
+                    print('Installing locked agent-browser npm package...', flush=True)
+                    run(
+                        str(node),
+                        str(app / 'node/node_modules/npm/bin/npm-cli.js'),
+                        'ci',
+                        '--ignore-scripts',
+                        '--no-audit',
+                        '--no-fund',
+                        cwd=br,
+                    )
                 if not (br / 'node_modules/@agent-browser/cli-win32-x64-msvc/bin/agent-browser.exe').is_file():
                     raise ValueError('Missing agent-browser Windows binary')
-            _rewrite_pyvenv_cfg(stage, dst)
+
+            if browser:
+                with ThreadPoolExecutor(max_workers=2) as dep_pool:
+                    f_py = dep_pool.submit(_setup_python_env)
+                    f_npm = dep_pool.submit(_setup_browser_npm)
+                    f_py.result()
+                    f_npm.result()
+            else:
+                _setup_python_env()
 
         (stage / 'Start Qwen Veil.cmd').write_bytes(
             b'@echo off\r\n"%~dp0Profile\\Qwen4-Local\\venv\\Scripts\\python.exe" -B "%~dp0Veil.py" %*\r\nif errorlevel 1 pause\r\n'

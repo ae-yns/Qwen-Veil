@@ -7,6 +7,7 @@ fix such as windowsHide is already present), otherwise patching aborts cleanly i
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 import hashlib
 import json
@@ -93,14 +94,23 @@ def verify_runtime_manifest(runtime: Path) -> tuple[bool, dict[str, str], str, l
         return False, {}, mf_sha, ['checksums.json (invalid JSON)'], []
     if not isinstance(files, dict) or not files:
         return False, {}, mf_sha, ['checksums.json (empty)'], []
-    missing: list[str] = []
-    modified: list[str] = []
-    for key, digest in files.items():
+    def _check_one(item: tuple[str, str]) -> tuple[str, str | None]:
+        key, digest = item
         p = runtime / key
         if not p.is_file():
-            missing.append(key)
-        elif hashlib.sha256(p.read_bytes()).hexdigest() != digest:
-            modified.append(key)
+            return ('missing', key)
+        if hashlib.sha256(p.read_bytes()).hexdigest() != digest:
+            return ('modified', key)
+        return ('ok', None)
+
+    missing: list[str] = []
+    modified: list[str] = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for status, key in pool.map(_check_one, files.items()):
+            if status == 'missing' and key is not None:
+                missing.append(key)
+            elif status == 'modified' and key is not None:
+                modified.append(key)
     return (not missing and not modified), files, mf_sha, missing, modified
 
 
