@@ -42,6 +42,358 @@ FORBIDDEN_BROWSER_RE = re.compile(
     re.I,
 )
 SKILL_LINE_RE = re.compile(r'^\s*[-*]\s*([a-z][a-z0-9_-]+)\s*(?::|—|–|-)\s+', re.M)
+TOOL_CALL_OPEN = '<tool_call>'
+TOOL_CALL_CLOSE = '</tool_call>'
+XML_FUNC_RE = re.compile(r'^\s*<function=([A-Za-z0-9_.-]+)\s*>', re.S)
+XML_PARAM_RE = re.compile(r'<parameter=([A-Za-z0-9_.-]+)\s*>', re.S)
+
+
+def _coerce_param_value(raw_val: str, schema: dict[str, Any] | None) -> tuple[bool, Any]:
+    """Coerce an extracted XML parameter string according to its JSON Schema type."""
+    if not isinstance(schema, dict):
+        return True, raw_val
+    ptype = schema.get('type')
+    types = [ptype] if isinstance(ptype, str) else (list(ptype) if isinstance(ptype, list) else [])
+    if not types or 'string' in types and len(types) == 1:
+        return True, raw_val
+    s = raw_val.strip()
+    if 'boolean' in types:
+        low = s.lower()
+        if low == 'true':
+            return True, True
+        if low == 'false':
+            return True, False
+    if 'integer' in types:
+        if re.fullmatch(r'-?\d+', s):
+            return True, int(s)
+    if 'number' in types:
+        try:
+            return True, float(s) if ('.' in s or 'e' in s.lower()) else int(s)
+        except ValueError:
+            pass
+    if 'array' in types or 'object' in types:
+        try:
+            parsed = json.loads(s)
+            if ('array' in types and isinstance(parsed, list)) or ('object' in types and isinstance(parsed, dict)):
+                return True, parsed
+        except ValueError:
+            pass
+    if 'null' in types and s.lower() == 'null':
+        return True, None
+    if 'string' in types:
+        return True, raw_val
+    return False, raw_val
+
+
+def _clean_xml_param_value(chunk: str) -> str:
+    val = re.sub(r'</parameter>\s*$', '', chunk, flags=re.S)
+    val = re.sub(r'</function>\s*$', '', val, flags=re.S)
+    if '\n' in val:
+        # Strip only a single outer newline next to tags so code indentation stays intact
+        val = re.sub(r'^\r?\n', '', val, count=1)
+        val = re.sub(r'\r?\n[ \t]*$', '', val, count=1)
+        return val
+    return val.strip()
+
+
+def _tool_schema_map(tools: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get('type') != 'function':
+            continue
+        fn = tool.get('function') or {}
+        name = fn.get('name')
+        if isinstance(name, str) and name:
+            params = fn.get('parameters')
+            out[name] = params if isinstance(params, dict) else {'type': 'object', 'properties': {}}
+    return out
+
+
+def parse_leaked_tool_call(
+    block: str,
+    tool_schemas: dict[str, dict[str, Any]],
+    has_skill_split: bool,
+) -> dict[str, Any] | None:
+    """Strictly parse a single `<tool_call>...</tool_call>` block into a normalized raw call dict.
+
+    Supports both valid and malformed (single-line / missing closing tags) Qwen XML
+    as well as JSON-inside-<tool_call>. Returns None if the block does not match a
+    real tool with valid required arguments so prose/examples pass through untouched.
+    """
+    m_inner = re.fullmatch(r'\s*<tool_call>\s*(.*?)\s*</tool_call>\s*', block, re.S)
+    if not m_inner:
+        return None
+    inner = m_inner.group(1).strip()
+    if not inner:
+        return None
+
+    name: str | None = None
+    raw_args: dict[str, Any] | None = None
+    from_xml = False
+
+    if inner.startswith('{'):
+        try:
+            obj = json.loads(inner)
+        except ValueError:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        cand_name = obj.get('name') if isinstance(obj.get('name'), str) else obj.get('tool')
+        if not isinstance(cand_name, str) or not cand_name:
+            return None
+        if 'arguments' in obj:
+            a = obj['arguments']
+            if isinstance(a, str):
+                try:
+                    a = json.loads(a)
+                except ValueError:
+                    return None
+            if not isinstance(a, dict):
+                return None
+            raw_args = dict(a)
+        else:
+            raw_args = {k: v for k, v in obj.items() if k not in ('name', 'tool')}
+        name = cand_name
+    else:
+        mf = XML_FUNC_RE.match(inner)
+        if not mf:
+            return None
+        from_xml = True
+        name = mf.group(1)
+        body = inner[mf.end():]
+        body = re.sub(r'</function>\s*$', '', body, flags=re.S)
+        pm = list(XML_PARAM_RE.finditer(body))
+        raw_args = {}
+        if not pm:
+            if body.strip():
+                return None
+        else:
+            # Reject stray prose before the first <parameter=...>
+            if body[:pm[0].start()].strip():
+                return None
+            for idx, m in enumerate(pm):
+                pkey = m.group(1)
+                v_start = m.end()
+                v_end = pm[idx + 1].start() if idx + 1 < len(pm) else len(body)
+                raw_args[pkey] = _clean_xml_param_value(body[v_start:v_end])
+
+    assert name is not None and raw_args is not None
+
+    # Validate against real request tool schemas (including split skill aliases)
+    if has_skill_split and name in ('query_skills', 'load_skill', 'run_skill_args'):
+        req_keys = {'query_skills': ['query'], 'load_skill': ['skill'], 'run_skill_args': ['skill', 'args']}[name]
+        if not all(isinstance(raw_args.get(k), str) and raw_args[k].strip() for k in req_keys):
+            return None
+        return {'tool': name, **{k: raw_args[k].strip() for k in req_keys}}
+
+    if name not in tool_schemas:
+        return None
+
+    schema = tool_schemas[name]
+    props = schema.get('properties') if isinstance(schema.get('properties'), dict) else {}
+    required = list(schema.get('required') or [])
+    coerced: dict[str, Any] = {}
+    for k, v in raw_args.items():
+        pspec = props.get(k) if isinstance(props, dict) else None
+        if props and k not in props and schema.get('additionalProperties') is False:
+            return None
+        if from_xml and isinstance(v, str):
+            ok, val = _coerce_param_value(v, pspec)
+            if not ok:
+                return None
+            coerced[k] = val
+        else:
+            coerced[k] = v
+    for rkey in required:
+        if rkey not in coerced:
+            return None
+        if isinstance(coerced[rkey], str) and not coerced[rkey] and rkey != 'content':
+            return None
+    return {'tool': name, 'arguments': coerced}
+
+
+def _canonical_tool_sig(tc: dict[str, Any]) -> tuple[str, str]:
+    fn = tc.get('function') or {}
+    name = str(fn.get('name') or '')
+    raw_a = fn.get('arguments') or '{}'
+    try:
+        canon = json.dumps(json.loads(raw_a) if isinstance(raw_a, str) else raw_a, sort_keys=True, ensure_ascii=False)
+    except Exception:
+        canon = str(raw_a).strip()
+    return (name, canon)
+
+
+def _partial_tag_suffix_len(text: str, tag: str) -> int:
+    """Return length of longest suffix of `text` that is a proper prefix of `tag`."""
+    max_k = min(len(text), len(tag) - 1)
+    for k in range(max_k, 0, -1):
+        if text.endswith(tag[:k]):
+            return k
+    return 0
+
+
+class LeakedToolCallFilter:
+    """Zero-latency streaming filter that recovers valid leaked `<tool_call>...</tool_call>` blocks.
+
+    - Streams plain text immediately unless `<tool_call>` (or its boundary prefix) appears.
+    - Tracks fenced code blocks (``` / ~~~) and inline backticks so documentation/code examples pass untouched.
+    - Validates every block strictly against the request's tool schemas and `normalize_and_cap_calls()`.
+    - Flushes invalid/unclosed blocks verbatim so no user-facing text is ever lost.
+    """
+
+    def __init__(
+        self,
+        tools: list[dict[str, Any]],
+        has_skill_split: bool,
+        state: 'StrictProxyState',
+    ) -> None:
+        self.tool_schemas = _tool_schema_map(tools)
+        self.valid_names = set(self.tool_schemas)
+        self.has_skill_split = has_skill_split
+        self.state = state
+        self.in_fence: str | None = None
+        self.in_inline_code = False
+        self.at_line_start = True
+        self.line_prefix = ''
+        self.capturing = False
+        self.capture_buf = ''
+        self.tail_buf = ''
+        self.pending_raw_calls: list[dict[str, Any]] = []
+
+    def _update_md_state(self, text: str) -> None:
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == '\n':
+                self.at_line_start = True
+                self.line_prefix = ''
+                self.in_inline_code = False
+                i += 1
+                continue
+            if self.at_line_start:
+                self.line_prefix += ch
+                stripped = self.line_prefix.lstrip(' ')
+                if len(self.line_prefix) - len(stripped) <= 3 and stripped in ('```', '~~~'):
+                    if self.in_fence is None:
+                        self.in_fence = stripped
+                    elif self.in_fence == stripped:
+                        self.in_fence = None
+                    self.at_line_start = False
+                elif stripped and not ('```'.startswith(stripped) or '~~~'.startswith(stripped)):
+                    self.at_line_start = False
+                    if self.in_fence is None and ch == '`':
+                        self.in_inline_code = not self.in_inline_code
+                i += 1
+                continue
+            if self.in_fence is None and ch == '`':
+                self.in_inline_code = not self.in_inline_code
+            i += 1
+
+    def feed(self, text: str) -> str:
+        if not text:
+            return ''
+        data = self.tail_buf + text
+        self.tail_buf = ''
+        emit_parts: list[str] = []
+
+        while data:
+            if self.capturing:
+                self.capture_buf += data
+                data = ''
+                close_idx = self.capture_buf.find(TOOL_CALL_CLOSE)
+                if close_idx != -1:
+                    end_pos = close_idx + len(TOOL_CALL_CLOSE)
+                    block = self.capture_buf[:end_pos]
+                    data = self.capture_buf[end_pos:]
+                    self.capture_buf = ''
+                    self.capturing = False
+                    parsed = parse_leaked_tool_call(block, self.tool_schemas, self.has_skill_split)
+                    if parsed is not None:
+                        self.pending_raw_calls.append(parsed)
+                    else:
+                        self._update_md_state(block)
+                        emit_parts.append(block)
+                    continue
+                # Safety cap: never buffer unbounded text if a model forgot </tool_call>
+                if len(self.capture_buf) > 65536:
+                    flushed = self.capture_buf
+                    self.capture_buf = ''
+                    self.capturing = False
+                    self._update_md_state(flushed)
+                    emit_parts.append(flushed)
+                break
+
+            open_idx = data.find(TOOL_CALL_OPEN)
+            if open_idx != -1:
+                before = data[:open_idx]
+                if before:
+                    self._update_md_state(before)
+                    emit_parts.append(before)
+                if self.in_fence is not None or self.in_inline_code:
+                    # Inside a code block or inline code: emit <tool_call> verbatim
+                    self._update_md_state(TOOL_CALL_OPEN)
+                    emit_parts.append(TOOL_CALL_OPEN)
+                    data = data[open_idx + len(TOOL_CALL_OPEN):]
+                    continue
+                self.capturing = True
+                self.capture_buf = TOOL_CALL_OPEN
+                data = data[open_idx + len(TOOL_CALL_OPEN):]
+                continue
+
+            # No full <tool_call> in `data`: hold only a possible partial prefix at chunk boundary
+            keep = _partial_tag_suffix_len(data, TOOL_CALL_OPEN)
+            if keep:
+                safe = data[:-keep]
+                self.tail_buf = data[-keep:]
+            else:
+                safe = data
+            if safe:
+                self._update_md_state(safe)
+                emit_parts.append(safe)
+            data = ''
+
+        return ''.join(emit_parts)
+
+    def finalize(self, native_tool_calls: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+        """Flush any unclosed buffer and return (remaining_text, deduplicated_recovered_tool_calls)."""
+        rem_text = ''
+        if self.capturing:
+            rem_text = self.capture_buf
+            self.capture_buf = ''
+            self.capturing = False
+        if self.tail_buf:
+            rem_text += self.tail_buf
+            self.tail_buf = ''
+
+        if not self.pending_raw_calls:
+            return rem_text, []
+
+        local_stats = {'capped_skill': 0, 'capped_shell': 0, 'capped_mixed': 0, 'blocked_browser': 0, 'parallel_batches': 0}
+        recovered, _blocked = normalize_and_cap_calls(
+            self.pending_raw_calls,
+            self.valid_names,
+            self.has_skill_split,
+            local_stats,
+        )
+        for k, v in local_stats.items():
+            if v:
+                self.state.inc(k, v)
+
+        native_sigs = {_canonical_tool_sig(tc) for tc in native_tool_calls}
+        final_calls: list[dict[str, Any]] = []
+        seen_sigs = set(native_sigs)
+        for tc in recovered:
+            sig = _canonical_tool_sig(tc)
+            if sig in seen_sigs:
+                self.state.inc('deduped_xml_leaks')
+                continue
+            seen_sigs.add(sig)
+            final_calls.append(tc)
+
+        if final_calls:
+            self.state.inc('recovered_xml_calls', len(final_calls))
+        return rem_text, final_calls
 
 STRICT_ADDENDUM = (
     'Choose JSON mode="chat" (no tool needed) or mode="tools" with 1 to 4 calls.\n'
@@ -532,6 +884,8 @@ class StrictProxyState:
             'capped_shell': 0,
             'capped_mixed': 0,
             'blocked_browser': 0,
+            'recovered_xml_calls': 0,
+            'deduped_xml_leaks': 0,
         }
 
     def is_enabled(self) -> bool:
@@ -577,7 +931,17 @@ def make_handler(state: StrictProxyState):
             self.end_headers()
             self.wfile.write(body)
 
-        def _forward_raw(self, method: str, path: str, body: bytes | None, headers: dict[str, str], is_stream: bool) -> None:
+        def _forward_raw(
+            self,
+            method: str,
+            path: str,
+            body: bytes | None,
+            headers: dict[str, str],
+            is_stream: bool,
+            *,
+            recover_tools: list[dict[str, Any]] | None = None,
+            has_skill_split: bool = False,
+        ) -> None:
             url = state.upstream + path
             req = urllib.request.Request(url, data=body, headers=headers, method=method)
             try:
@@ -601,15 +965,166 @@ def make_handler(state: StrictProxyState):
                     self.send_header('Cache-Control', 'no-cache')
                     self.send_header('Connection', 'close')
                     self.end_headers()
-                    while True:
-                        chunk = resp.read(4096)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
+                    if not recover_tools:
+                        while True:
+                            chunk = resp.read(4096)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                        self.close_connection = True
+                        return
+
+                    # Streaming SSE with guarded <tool_call> recovery
+                    flt = LeakedToolCallFilter(recover_tools, has_skill_split, state)
+                    native_by_idx: dict[int, dict[str, Any]] = {}
+                    last_cid = 'chatcmpl-strict-' + uuid.uuid4().hex[:12]
+                    last_model = ''
+                    last_created = int(time.time())
+                    emitted_recovered = False
+
+                    def _emit_sse(obj: dict[str, Any]) -> None:
+                        self.wfile.write(f'data: {json.dumps(obj, ensure_ascii=False)}\n\n'.encode('utf8'))
                         self.wfile.flush()
+
+                    def _native_completed() -> list[dict[str, Any]]:
+                        return [
+                            {
+                                'id': v.get('id') or f'call_{k}',
+                                'type': 'function',
+                                'function': {'name': v.get('name', ''), 'arguments': v.get('arguments', '')},
+                            }
+                            for k, v in sorted(native_by_idx.items())
+                            if v.get('name')
+                        ]
+
+                    def _flush_pending(finish_obj: dict[str, Any] | None = None) -> None:
+                        nonlocal emitted_recovered
+                        if emitted_recovered:
+                            if finish_obj is not None:
+                                _emit_sse(finish_obj)
+                            return
+                        emitted_recovered = True
+                        rem_text, rec_calls = flt.finalize(_native_completed())
+                        if rem_text:
+                            _emit_sse({
+                                'id': last_cid,
+                                'object': 'chat.completion.chunk',
+                                'created': last_created,
+                                'model': last_model,
+                                'choices': [{'index': 0, 'delta': {'content': rem_text}, 'finish_reason': None}],
+                            })
+                        if rec_calls:
+                            base_idx = (max(native_by_idx) + 1) if native_by_idx else 0
+                            indexed = [
+                                {
+                                    'index': base_idx + i,
+                                    'id': tc['id'],
+                                    'type': 'function',
+                                    'function': {'name': tc['function']['name'], 'arguments': tc['function']['arguments']},
+                                }
+                                for i, tc in enumerate(rec_calls)
+                            ]
+                            _emit_sse({
+                                'id': last_cid,
+                                'object': 'chat.completion.chunk',
+                                'created': last_created,
+                                'model': last_model,
+                                'choices': [{'index': 0, 'delta': {'tool_calls': indexed}, 'finish_reason': None}],
+                            })
+                            if finish_obj is not None:
+                                chs = finish_obj.get('choices') or []
+                                if chs and isinstance(chs[0], dict):
+                                    chs[0]['finish_reason'] = 'tool_calls'
+                        if finish_obj is not None:
+                            _emit_sse(finish_obj)
+
+                    for raw_line in resp:
+                        line = raw_line.decode('utf8', errors='replace')
+                        stripped = line.strip()
+                        if not stripped.startswith('data:'):
+                            if stripped:
+                                self.wfile.write(raw_line)
+                                self.wfile.flush()
+                            continue
+                        payload_str = stripped[5:].strip()
+                        if payload_str == '[DONE]':
+                            _flush_pending(None)
+                            self.wfile.write(b'data: [DONE]\n\n')
+                            self.wfile.flush()
+                            continue
+                        try:
+                            evt = json.loads(payload_str)
+                        except ValueError:
+                            self.wfile.write(raw_line)
+                            self.wfile.flush()
+                            continue
+                        if isinstance(evt.get('id'), str):
+                            last_cid = evt['id']
+                        if isinstance(evt.get('model'), str):
+                            last_model = evt['model']
+                        if isinstance(evt.get('created'), int):
+                            last_created = evt['created']
+                        choices = evt.get('choices')
+                        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                            _emit_sse(evt)
+                            continue
+                        ch0 = choices[0]
+                        delta = ch0.get('delta')
+                        if isinstance(delta, dict):
+                            # Track upstream native tool_calls for deduplication
+                            if isinstance(delta.get('tool_calls'), list):
+                                for tc in delta['tool_calls']:
+                                    if not isinstance(tc, dict):
+                                        continue
+                                    idx = int(tc.get('index', 0) or 0)
+                                    slot = native_by_idx.setdefault(idx, {'id': '', 'name': '', 'arguments': ''})
+                                    if tc.get('id'):
+                                        slot['id'] = str(tc['id'])
+                                    fn = tc.get('function') or {}
+                                    if fn.get('name'):
+                                        slot['name'] += str(fn['name'])
+                                    if fn.get('arguments'):
+                                        slot['arguments'] += str(fn['arguments'])
+                            content_piece = delta.get('content')
+                            if isinstance(content_piece, str) and content_piece:
+                                filtered = flt.feed(content_piece)
+                                if filtered:
+                                    delta['content'] = filtered
+                                else:
+                                    delta.pop('content', None)
+                                    # Drop empty no-op chunk unless it carries role, reasoning, tool_calls, or finish_reason
+                                    if not delta and ch0.get('finish_reason') is None and not evt.get('usage'):
+                                        continue
+                        if ch0.get('finish_reason') is not None:
+                            _flush_pending(evt)
+                        else:
+                            _emit_sse(evt)
+                    _flush_pending(None)
                     self.close_connection = True
                 else:
                     data = resp.read()
+                    if recover_tools and resp.status == 200:
+                        try:
+                            obj = json.loads(data.decode('utf8'))
+                            choices = obj.get('choices') or []
+                            if choices and isinstance(choices[0], dict):
+                                msg = choices[0].get('message') or {}
+                                txt = msg.get('content')
+                                if isinstance(txt, str) and TOOL_CALL_OPEN in txt:
+                                    flt = LeakedToolCallFilter(recover_tools, has_skill_split, state)
+                                    cleaned = flt.feed(txt)
+                                    native_tcs = list(msg.get('tool_calls') or [])
+                                    rem, rec_calls = flt.finalize(native_tcs)
+                                    final_txt = (cleaned + rem).strip()
+                                    if rec_calls or (cleaned + rem) != txt:
+                                        msg['content'] = final_txt or None
+                                        if rec_calls:
+                                            msg['tool_calls'] = native_tcs + rec_calls
+                                            choices[0]['finish_reason'] = 'tool_calls'
+                                        data = json.dumps(obj, ensure_ascii=False).encode('utf8')
+                        except Exception:
+                            pass
                     self.send_response(resp.status)
                     self.send_header('Content-Type', ct)
                     self.send_header('Content-Length', str(len(data)))
@@ -758,18 +1273,18 @@ def make_handler(state: StrictProxyState):
                         rjson = _call_anyof(retry_payload)
                     except Exception:
                         state.inc('fallbacks')
-                        return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
+                        return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream, recover_tools=tools, has_skill_split=has_skill_split)
                 else:
                     state.inc('fallbacks')
-                    return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
+                    return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream, recover_tools=tools, has_skill_split=has_skill_split)
             except Exception:
                 state.inc('fallbacks')
-                return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
+                return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream, recover_tools=tools, has_skill_split=has_skill_split)
 
             choice = (rjson.get('choices') or [{}])[0]
             if choice.get('finish_reason') == 'length':
                 state.inc('fallbacks')
-                return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
+                return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream, recover_tools=tools, has_skill_split=has_skill_split)
 
             content = (choice.get('message') or {}).get('content') or ''
             try:
@@ -782,7 +1297,7 @@ def make_handler(state: StrictProxyState):
                     raise ValueError('Invalid mode/calls payload')
             except Exception:
                 state.inc('fallbacks')
-                return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
+                return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream, recover_tools=tools, has_skill_split=has_skill_split)
 
             local_stats = {'capped_skill': 0, 'capped_shell': 0, 'capped_mixed': 0, 'blocked_browser': 0, 'parallel_batches': 0}
             tool_calls, blocked_notes = normalize_and_cap_calls(raw_calls, valid_names, has_skill_split, local_stats)
@@ -836,7 +1351,15 @@ def make_handler(state: StrictProxyState):
                     'Respond directly in plain text to the user. Never output <tool_call> tags or XML tool markup.',
                 )
             reply_bytes = json.dumps(reply_payload, ensure_ascii=False).encode('utf8')
-            return self._forward_raw('POST', self.path, reply_bytes, req_headers, is_stream)
+            return self._forward_raw(
+                'POST',
+                self.path,
+                reply_bytes,
+                req_headers,
+                is_stream,
+                recover_tools=tools,
+                has_skill_split=has_skill_split,
+            )
 
         def _copy_headers(self) -> dict[str, str]:
             out: dict[str, str] = {}
