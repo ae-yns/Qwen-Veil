@@ -88,7 +88,23 @@ def copy(path: Path, target: Path) -> None:
 
 
 def run(*args, **kwargs) -> None:
-    subprocess.run(args, check=True, **kwargs)
+    if os.name == 'nt' and 'creationflags' not in kwargs:
+        kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    capture = 'stdout' not in kwargs and 'stderr' not in kwargs
+    if capture:
+        kwargs['stdout'] = subprocess.PIPE
+        kwargs['stderr'] = subprocess.STDOUT
+    res = subprocess.run(args, check=False, **kwargs)
+    if res.returncode != 0:
+        raw = res.stderr if res.stderr else (res.stdout if capture else None)
+        detail = ''
+        if raw:
+            detail = (raw.decode('utf8', errors='replace') if isinstance(raw, (bytes, bytearray)) else str(raw)).strip()
+        if detail:
+            print(detail[-1200:], file=sys.stderr, flush=True)
+            brief = detail if len(detail) <= 500 else detail[:240] + '\n...\n' + detail[-240:]
+            raise RuntimeError(f'{Path(str(args[0])).name} exited with code {res.returncode}: {brief}')
+        raise subprocess.CalledProcessError(res.returncode, args)
 
 
 def find_brave() -> Path | None:

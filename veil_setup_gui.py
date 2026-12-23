@@ -997,6 +997,7 @@ class VeilSetupApp:
                     stderr=subprocess.STDOUT,
                     text=True,
                     errors='replace',
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                 )
                 assert proc.stdout is not None
                 for line in proc.stdout:
