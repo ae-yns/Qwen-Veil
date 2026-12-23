@@ -537,6 +537,101 @@ def _merge_system_addendum(messages: list[dict[str, Any]], addendum: str) -> lis
     return [{'role': 'system', 'content': addendum}] + out
 
 
+def _extract_thinking_controls(payload: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    """Inspect incoming OpenAI request for thinking/effort settings.
+
+    Returns (thinking_enabled, forward_fields). When thinking is explicitly disabled,
+    returns (False, {'chat_template_kwargs': {'enable_thinking': False}}).
+    """
+    tkw = payload.get('chat_template_kwargs') if isinstance(payload.get('chat_template_kwargs'), dict) else {}
+    reasoning = payload.get('reasoning') if isinstance(payload.get('reasoning'), dict) else {}
+    raw_effort = (
+        tkw.get('reasoning_effort')
+        or payload.get('reasoning_effort')
+        or reasoning.get('effort')
+    )
+    effort_str = str(raw_effort).strip().lower() if isinstance(raw_effort, str) else ''
+
+    explicit_off = (
+        payload.get('enable_thinking') is False
+        or payload.get('reasoning') is False
+        or reasoning.get('enabled') is False
+        or tkw.get('enable_thinking') is False
+        or tkw.get('thinking') is False
+        or effort_str in ('off', 'none', 'disabled', 'false', 'no_think')
+        or payload.get('reasoning_budget') == 0
+    )
+    if explicit_off:
+        return False, {'chat_template_kwargs': {'enable_thinking': False}}
+
+    fwd: dict[str, Any] = {}
+    if payload.get('reasoning_effort') is not None:
+        fwd['reasoning_effort'] = payload['reasoning_effort']
+    if isinstance(payload.get('reasoning'), dict) and payload['reasoning']:
+        fwd['reasoning'] = copy.deepcopy(payload['reasoning'])
+    if payload.get('enable_thinking') is True:
+        fwd['enable_thinking'] = True
+    if payload.get('reasoning_budget') is not None:
+        fwd['reasoning_budget'] = payload['reasoning_budget']
+    if tkw:
+        fwd['chat_template_kwargs'] = copy.deepcopy(tkw)
+    return True, fwd
+
+
+def _strip_thinking_controls_for_nothink(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return a payload copy configured for non-thinking without conflicting effort keys."""
+    out = dict(payload)
+    for key in ('reasoning_effort', 'reasoning', 'reasoning_budget', 'enable_thinking'):
+        out.pop(key, None)
+    tkw = dict(out.get('chat_template_kwargs')) if isinstance(out.get('chat_template_kwargs'), dict) else {}
+    tkw.pop('reasoning_effort', None)
+    tkw.pop('thinking', None)
+    tkw['enable_thinking'] = False
+    out['chat_template_kwargs'] = tkw
+    return out
+
+
+THINK_BLOCK_RE = re.compile(r'^\s*<think>(.*?)</think>\s*', re.S)
+
+
+def _split_content_thinking(content: str) -> tuple[str, str]:
+    """Extract leading `<think>...</think>` if an upstream engine put thinking inside `content`."""
+    m = THINK_BLOCK_RE.match(content or '')
+    if not m:
+        return '', content or ''
+    return m.group(1), (content or '')[m.end():]
+
+
+def _make_post_thinking_reply_payload(
+    payload: dict[str, Any],
+    messages: list[dict[str, Any]],
+    completed_reasoning: str,
+    *,
+    keep_tools: bool = False,
+) -> dict[str, Any]:
+    """Build an unconstrained reply payload after `anyOf` already streamed thinking."""
+    reply_payload = _strip_thinking_controls_for_nothink(payload)
+    if not keep_tools:
+        reply_payload.pop('tools', None)
+        reply_payload.pop('tool_choice', None)
+    clipped = completed_reasoning.strip()
+    if len(clipped) > 16000:
+        clipped = clipped[:6000] + '\n...\n' + clipped[-9500:]
+    note = (
+        'Respond directly in plain text to the user. Never output <tool_call> tags or XML tool markup.'
+        if not keep_tools
+        else 'Continue directly based on your completed reasoning below.'
+    )
+    if clipped:
+        note += (
+            '\n\nYour reasoning for this turn is already complete and shown to the user. '
+            'Use its conclusions directly without repeating your internal thinking:\n'
+            '<completed_reasoning>\n' + clipped + '\n</completed_reasoning>'
+        )
+    reply_payload['messages'] = _merge_system_addendum(messages, note)
+    return reply_payload
+
+
 def build_anyof_schema(
     tools: list[dict[str, Any]],
     messages: list[dict[str, Any]],
@@ -782,7 +877,19 @@ def normalize_and_cap_calls(
     return out, blocked_notes
 
 
-def make_tool_calls_completion(model: str, tool_calls: list[dict[str, Any]], usage: dict[str, Any] | None = None) -> dict[str, Any]:
+def make_tool_calls_completion(
+    model: str,
+    tool_calls: list[dict[str, Any]],
+    usage: dict[str, Any] | None = None,
+    reasoning_content: str = '',
+) -> dict[str, Any]:
+    msg: dict[str, Any] = {
+        'role': 'assistant',
+        'content': None,
+        'tool_calls': tool_calls,
+    }
+    if reasoning_content:
+        msg['reasoning_content'] = reasoning_content
     return {
         'id': 'chatcmpl-strict-' + uuid.uuid4().hex[:12],
         'object': 'chat.completion',
@@ -790,18 +897,22 @@ def make_tool_calls_completion(model: str, tool_calls: list[dict[str, Any]], usa
         'model': model,
         'choices': [{
             'index': 0,
-            'message': {
-                'role': 'assistant',
-                'content': None,
-                'tool_calls': tool_calls,
-            },
+            'message': msg,
             'finish_reason': 'tool_calls',
         }],
         'usage': usage or {},
     }
 
 
-def make_text_completion(model: str, text: str, usage: dict[str, Any] | None = None) -> dict[str, Any]:
+def make_text_completion(
+    model: str,
+    text: str,
+    usage: dict[str, Any] | None = None,
+    reasoning_content: str = '',
+) -> dict[str, Any]:
+    msg: dict[str, Any] = {'role': 'assistant', 'content': text}
+    if reasoning_content:
+        msg['reasoning_content'] = reasoning_content
     return {
         'id': 'chatcmpl-strict-' + uuid.uuid4().hex[:12],
         'object': 'chat.completion',
@@ -809,18 +920,39 @@ def make_text_completion(model: str, text: str, usage: dict[str, Any] | None = N
         'model': model,
         'choices': [{
             'index': 0,
-            'message': {'role': 'assistant', 'content': text},
+            'message': msg,
             'finish_reason': 'stop',
         }],
         'usage': usage or {},
     }
 
 
-def format_sse_tool_calls(model: str, tool_calls: list[dict[str, Any]], usage: dict[str, Any] | None = None) -> bytes:
-    cid = 'chatcmpl-strict-' + uuid.uuid4().hex[:12]
-    created = int(time.time())
+def format_sse_tool_calls(
+    model: str,
+    tool_calls: list[dict[str, Any]],
+    usage: dict[str, Any] | None = None,
+    reasoning_content: str = '',
+    *,
+    cid: str | None = None,
+    created: int | None = None,
+    include_role: bool = True,
+) -> bytes:
+    cid = cid or ('chatcmpl-strict-' + uuid.uuid4().hex[:12])
+    created = created or int(time.time())
     chunks = []
-    # First chunk: role + indexed tool_call deltas (OpenAI streaming spec)
+    if reasoning_content:
+        r_delta: dict[str, Any] = {'reasoning_content': reasoning_content}
+        if include_role:
+            r_delta['role'] = 'assistant'
+            include_role = False
+        chunks.append({
+            'id': cid,
+            'object': 'chat.completion.chunk',
+            'created': created,
+            'model': model,
+            'choices': [{'index': 0, 'delta': r_delta, 'finish_reason': None}],
+        })
+    # Indexed tool_call deltas (OpenAI streaming spec)
     indexed = [
         {
             'index': idx,
@@ -830,12 +962,15 @@ def format_sse_tool_calls(model: str, tool_calls: list[dict[str, Any]], usage: d
         }
         for idx, tc in enumerate(tool_calls)
     ]
+    tc_delta: dict[str, Any] = {'tool_calls': indexed}
+    if include_role:
+        tc_delta['role'] = 'assistant'
     chunks.append({
         'id': cid,
         'object': 'chat.completion.chunk',
         'created': created,
         'model': model,
-        'choices': [{'index': 0, 'delta': {'role': 'assistant', 'tool_calls': indexed}, 'finish_reason': None}],
+        'choices': [{'index': 0, 'delta': tc_delta, 'finish_reason': None}],
     })
     end_chunk: dict[str, Any] = {
         'id': cid,
@@ -956,13 +1091,48 @@ def make_handler(state: StrictProxyState):
             *,
             recover_tools: list[dict[str, Any]] | None = None,
             has_skill_split: bool = False,
+            headers_already_sent: bool = False,
+            sse_cid: str | None = None,
+            prepend_reasoning: str = '',
         ) -> None:
             url = state.upstream + path
             req = urllib.request.Request(url, data=body, headers=headers, method=method)
             try:
                 resp = state.opener.open(req, timeout=300)
             except urllib.error.HTTPError as e:
+                if e.code in (400, 422) and body and b'"chat_template_kwargs"' in body:
+                    try:
+                        retry_obj = json.loads(body.decode('utf8'))
+                        if isinstance(retry_obj, dict) and 'chat_template_kwargs' in retry_obj:
+                            retry_obj.pop('chat_template_kwargs', None)
+                            retry_body = json.dumps(retry_obj, ensure_ascii=False).encode('utf8')
+                            return self._forward_raw(
+                                method,
+                                path,
+                                retry_body,
+                                headers,
+                                is_stream,
+                                recover_tools=recover_tools,
+                                has_skill_split=has_skill_split,
+                                headers_already_sent=headers_already_sent,
+                                sse_cid=sse_cid,
+                                prepend_reasoning=prepend_reasoning,
+                            )
+                    except Exception:
+                        pass
                 err_body = e.read()
+                if headers_already_sent:
+                    end_evt = {
+                        'id': sse_cid or ('chatcmpl-strict-' + uuid.uuid4().hex[:12]),
+                        'object': 'chat.completion.chunk',
+                        'created': int(time.time()),
+                        'model': '',
+                        'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}],
+                    }
+                    self.wfile.write(f'data: {json.dumps(end_evt)}\n\ndata: [DONE]\n\n'.encode('utf8'))
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
                 self.send_response(e.code)
                 self.send_header('Content-Type', e.headers.get('Content-Type', 'application/json'))
                 self.send_header('Content-Length', str(len(err_body)))
@@ -970,17 +1140,23 @@ def make_handler(state: StrictProxyState):
                 self.wfile.write(err_body)
                 return
             except (urllib.error.URLError, OSError):
+                if headers_already_sent:
+                    self.wfile.write(b'data: [DONE]\n\n')
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
                 return self._send_json(502, {'error': {'message': 'Upstream model server unavailable', 'type': 'proxy_error'}})
 
             with resp:
                 ct = resp.headers.get('Content-Type', 'application/json')
                 if is_stream or 'text/event-stream' in ct:
-                    self.send_response(resp.status)
-                    self.send_header('Content-Type', ct)
-                    self.send_header('Cache-Control', 'no-cache')
-                    self.send_header('Connection', 'close')
-                    self.end_headers()
-                    if not recover_tools:
+                    if not headers_already_sent:
+                        self.send_response(resp.status)
+                        self.send_header('Content-Type', ct)
+                        self.send_header('Cache-Control', 'no-cache')
+                        self.send_header('Connection', 'close')
+                        self.end_headers()
+                    if not recover_tools and not headers_already_sent:
                         while True:
                             chunk = resp.read(4096)
                             if not chunk:
@@ -990,15 +1166,17 @@ def make_handler(state: StrictProxyState):
                         self.close_connection = True
                         return
 
-                    # Streaming SSE with guarded <tool_call> recovery
-                    flt = LeakedToolCallFilter(recover_tools, has_skill_split, state)
+                    # Streaming SSE with guarded <tool_call> recovery (and optional continuation onto open SSE stream)
+                    flt = LeakedToolCallFilter(recover_tools, has_skill_split, state) if recover_tools else None
                     native_by_idx: dict[int, dict[str, Any]] = {}
-                    last_cid = 'chatcmpl-strict-' + uuid.uuid4().hex[:12]
+                    last_cid = sse_cid or ('chatcmpl-strict-' + uuid.uuid4().hex[:12])
                     last_model = ''
                     last_created = int(time.time())
                     emitted_recovered = False
 
                     def _emit_sse(obj: dict[str, Any]) -> None:
+                        if sse_cid:
+                            obj['id'] = sse_cid
                         self.wfile.write(f'data: {json.dumps(obj, ensure_ascii=False)}\n\n'.encode('utf8'))
                         self.wfile.flush()
 
@@ -1020,37 +1198,38 @@ def make_handler(state: StrictProxyState):
                                 _emit_sse(finish_obj)
                             return
                         emitted_recovered = True
-                        rem_text, rec_calls = flt.finalize(_native_completed())
-                        if rem_text:
-                            _emit_sse({
-                                'id': last_cid,
-                                'object': 'chat.completion.chunk',
-                                'created': last_created,
-                                'model': last_model,
-                                'choices': [{'index': 0, 'delta': {'content': rem_text}, 'finish_reason': None}],
-                            })
-                        if rec_calls:
-                            base_idx = (max(native_by_idx) + 1) if native_by_idx else 0
-                            indexed = [
-                                {
-                                    'index': base_idx + i,
-                                    'id': tc['id'],
-                                    'type': 'function',
-                                    'function': {'name': tc['function']['name'], 'arguments': tc['function']['arguments']},
-                                }
-                                for i, tc in enumerate(rec_calls)
-                            ]
-                            _emit_sse({
-                                'id': last_cid,
-                                'object': 'chat.completion.chunk',
-                                'created': last_created,
-                                'model': last_model,
-                                'choices': [{'index': 0, 'delta': {'tool_calls': indexed}, 'finish_reason': None}],
-                            })
-                            if finish_obj is not None:
-                                chs = finish_obj.get('choices') or []
-                                if chs and isinstance(chs[0], dict):
-                                    chs[0]['finish_reason'] = 'tool_calls'
+                        if flt is not None:
+                            rem_text, rec_calls = flt.finalize(_native_completed())
+                            if rem_text:
+                                _emit_sse({
+                                    'id': last_cid,
+                                    'object': 'chat.completion.chunk',
+                                    'created': last_created,
+                                    'model': last_model,
+                                    'choices': [{'index': 0, 'delta': {'content': rem_text}, 'finish_reason': None}],
+                                })
+                            if rec_calls:
+                                base_idx = (max(native_by_idx) + 1) if native_by_idx else 0
+                                indexed = [
+                                    {
+                                        'index': base_idx + i,
+                                        'id': tc['id'],
+                                        'type': 'function',
+                                        'function': {'name': tc['function']['name'], 'arguments': tc['function']['arguments']},
+                                    }
+                                    for i, tc in enumerate(rec_calls)
+                                ]
+                                _emit_sse({
+                                    'id': last_cid,
+                                    'object': 'chat.completion.chunk',
+                                    'created': last_created,
+                                    'model': last_model,
+                                    'choices': [{'index': 0, 'delta': {'tool_calls': indexed}, 'finish_reason': None}],
+                                })
+                                if finish_obj is not None:
+                                    chs = finish_obj.get('choices') or []
+                                    if chs and isinstance(chs[0], dict):
+                                        chs[0]['finish_reason'] = 'tool_calls'
                         if finish_obj is not None:
                             _emit_sse(finish_obj)
 
@@ -1074,7 +1253,7 @@ def make_handler(state: StrictProxyState):
                             self.wfile.write(raw_line)
                             self.wfile.flush()
                             continue
-                        if isinstance(evt.get('id'), str):
+                        if not sse_cid and isinstance(evt.get('id'), str):
                             last_cid = evt['id']
                         if isinstance(evt.get('model'), str):
                             last_model = evt['model']
@@ -1087,30 +1266,34 @@ def make_handler(state: StrictProxyState):
                         ch0 = choices[0]
                         delta = ch0.get('delta')
                         if isinstance(delta, dict):
-                            # Track upstream native tool_calls for deduplication
-                            if isinstance(delta.get('tool_calls'), list):
-                                for tc in delta['tool_calls']:
-                                    if not isinstance(tc, dict):
-                                        continue
-                                    idx = int(tc.get('index', 0) or 0)
-                                    slot = native_by_idx.setdefault(idx, {'id': '', 'name': '', 'arguments': ''})
-                                    if tc.get('id'):
-                                        slot['id'] = str(tc['id'])
-                                    fn = tc.get('function') or {}
-                                    if fn.get('name'):
-                                        slot['name'] += str(fn['name'])
-                                    if fn.get('arguments'):
-                                        slot['arguments'] += str(fn['arguments'])
-                            content_piece = delta.get('content')
-                            if isinstance(content_piece, str) and content_piece:
-                                filtered = flt.feed(content_piece)
-                                if filtered:
-                                    delta['content'] = filtered
-                                else:
-                                    delta.pop('content', None)
-                                    # Drop empty no-op chunk unless it carries role, reasoning, tool_calls, or finish_reason
-                                    if not delta and ch0.get('finish_reason') is None and not evt.get('usage'):
-                                        continue
+                            if headers_already_sent and delta.get('role') == 'assistant':
+                                delta.pop('role', None)
+                            if flt is not None:
+                                # Track upstream native tool_calls for deduplication
+                                if isinstance(delta.get('tool_calls'), list):
+                                    for tc in delta['tool_calls']:
+                                        if not isinstance(tc, dict):
+                                            continue
+                                        idx = int(tc.get('index', 0) or 0)
+                                        slot = native_by_idx.setdefault(idx, {'id': '', 'name': '', 'arguments': ''})
+                                        if tc.get('id'):
+                                            slot['id'] = str(tc['id'])
+                                        fn = tc.get('function') or {}
+                                        if fn.get('name'):
+                                            slot['name'] += str(fn['name'])
+                                        if fn.get('arguments'):
+                                            slot['arguments'] += str(fn['arguments'])
+                                content_piece = delta.get('content')
+                                if isinstance(content_piece, str) and content_piece:
+                                    filtered = flt.feed(content_piece)
+                                    if filtered:
+                                        delta['content'] = filtered
+                                    else:
+                                        delta.pop('content', None)
+                                        if not delta and ch0.get('finish_reason') is None and not evt.get('usage'):
+                                            continue
+                            if not delta and ch0.get('finish_reason') is None and not evt.get('usage'):
+                                continue
                         if ch0.get('finish_reason') is not None:
                             _flush_pending(evt)
                         else:
@@ -1119,14 +1302,18 @@ def make_handler(state: StrictProxyState):
                     self.close_connection = True
                 else:
                     data = resp.read()
-                    if recover_tools and resp.status == 200:
+                    if resp.status == 200 and (recover_tools or prepend_reasoning):
                         try:
                             obj = json.loads(data.decode('utf8'))
                             choices = obj.get('choices') or []
                             if choices and isinstance(choices[0], dict):
                                 msg = choices[0].get('message') or {}
+                                changed = False
+                                if prepend_reasoning and not msg.get('reasoning_content'):
+                                    msg['reasoning_content'] = prepend_reasoning
+                                    changed = True
                                 txt = msg.get('content')
-                                if isinstance(txt, str) and TOOL_CALL_OPEN in txt:
+                                if recover_tools and isinstance(txt, str) and TOOL_CALL_OPEN in txt:
                                     flt = LeakedToolCallFilter(recover_tools, has_skill_split, state)
                                     cleaned = flt.feed(txt)
                                     native_tcs = list(msg.get('tool_calls') or [])
@@ -1137,7 +1324,9 @@ def make_handler(state: StrictProxyState):
                                         if rec_calls:
                                             msg['tool_calls'] = native_tcs + rec_calls
                                             choices[0]['finish_reason'] = 'tool_calls'
-                                        data = json.dumps(obj, ensure_ascii=False).encode('utf8')
+                                        changed = True
+                                if changed:
+                                    data = json.dumps(obj, ensure_ascii=False).encode('utf8')
                         except Exception:
                             pass
                     self.send_response(resp.status)
@@ -1245,8 +1434,15 @@ def make_handler(state: StrictProxyState):
                 for t in tools
                 if isinstance(t, dict)
             )
-            orig_max = int(payload.get('max_tokens') or 2048)
-            router_max = max(2048, min(orig_max, 8192)) if has_writer else max(512, min(orig_max, 1536))
+            thinking_enabled, think_fields = _extract_thinking_controls(payload)
+            raw_max = payload.get('max_tokens')
+            orig_max = int(raw_max) if isinstance(raw_max, (int, float)) and int(raw_max) > 0 else 0
+            if thinking_enabled:
+                # Preserve generous output budget for Low / High / Extra High reasoning + JSON call
+                router_max = orig_max if orig_max >= 16384 else 32768
+            else:
+                eff_max = orig_max or 2048
+                router_max = max(2048, min(eff_max, 8192)) if has_writer else max(512, min(eff_max, 1536))
 
             forced_name = (tool_choice.get('function') or {}).get('name') if isinstance(tool_choice, dict) and tool_choice.get('type') == 'function' else None
             tool_summary = _format_tool_summary(tools, forced_name)
@@ -1258,34 +1454,62 @@ def make_handler(state: StrictProxyState):
                     + tool_summary
                 )
 
-            anyof_payload = {
+            use_stream_anyof = is_stream and thinking_enabled
+            anyof_payload: dict[str, Any] = {
                 'model': payload.get('model'),
                 'messages': _merge_system_addendum(messages, sys_add),
-                'temperature': 0,
-                'stream': False,
+                'stream': use_stream_anyof,
                 'max_tokens': router_max,
-                'chat_template_kwargs': {'enable_thinking': False},
                 'response_format': {
                     'type': 'json_schema',
                     'json_schema': {'name': 'veil_strict_calls', 'strict': True, 'schema': schema},
                 },
             }
+            if use_stream_anyof and isinstance(payload.get('stream_options'), dict):
+                anyof_payload['stream_options'] = copy.deepcopy(payload['stream_options'])
+            if thinking_enabled:
+                # Preserve caller's sampling params (or let engine use its thinking defaults; never force temp=0)
+                for skey in ('temperature', 'top_p', 'top_k', 'min_p', 'presence_penalty', 'repetition_penalty'):
+                    if payload.get(skey) is not None:
+                        anyof_payload[skey] = payload[skey]
+            else:
+                anyof_payload['temperature'] = 0
+            anyof_payload.update(think_fields)
+
             req_headers = dict(fwd_headers)
             req_headers['Content-Type'] = 'application/json'
 
-            def _call_anyof(body_dict: dict[str, Any]) -> dict[str, Any]:
+            headers_sent = False
+            stream_cid = 'chatcmpl-strict-' + uuid.uuid4().hex[:12]
+            stream_created = int(time.time())
+            streamed_reasoning = ''
+            model_name = str(payload.get('model') or '')
+            usage: dict[str, Any] = {}
+            finish_reason: str | None = None
+            content = ''
+
+            def _ensure_sse_headers() -> None:
+                nonlocal headers_sent
+                if not headers_sent:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                    self.send_header('Cache-Control', 'no-cache')
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                    headers_sent = True
+
+            def _open_anyof(body_dict: dict[str, Any]):
                 data_bytes = json.dumps(body_dict, ensure_ascii=False).encode('utf8')
                 r = urllib.request.Request(state.upstream + '/v1/chat/completions', data=data_bytes, headers=req_headers, method='POST')
-                with state.opener.open(r, timeout=180) as resp:
-                    return json.load(resp)
+                return state.opener.open(r, timeout=300)
 
             try:
-                rjson = _call_anyof(anyof_payload)
+                resp_anyof = _open_anyof(anyof_payload)
             except urllib.error.HTTPError as e:
                 if e.code in (400, 422) and 'chat_template_kwargs' in anyof_payload:
                     retry_payload = {k: v for k, v in anyof_payload.items() if k != 'chat_template_kwargs'}
                     try:
-                        rjson = _call_anyof(retry_payload)
+                        resp_anyof = _open_anyof(retry_payload)
                     except Exception:
                         state.inc('fallbacks')
                         return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream, recover_tools=tools, has_skill_split=has_skill_split)
@@ -1296,14 +1520,118 @@ def make_handler(state: StrictProxyState):
                 state.inc('fallbacks')
                 return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream, recover_tools=tools, has_skill_split=has_skill_split)
 
-            choice = (rjson.get('choices') or [{}])[0]
-            if choice.get('finish_reason') == 'length':
+            is_sse_resp = use_stream_anyof and (
+                'text/event-stream' in (resp_anyof.headers.get('Content-Type') or '').lower()
+            )
+            if is_sse_resp:
+                role_sent = False
+                content_parts: list[str] = []
+                reasoning_parts: list[str] = []
+                try:
+                    with resp_anyof:
+                        for raw_line in resp_anyof:
+                            stripped = raw_line.decode('utf8', errors='replace').strip()
+                            if not stripped.startswith('data:'):
+                                continue
+                            payload_str = stripped[5:].strip()
+                            if payload_str == '[DONE]':
+                                break
+                            try:
+                                evt = json.loads(payload_str)
+                            except ValueError:
+                                continue
+                            if isinstance(evt.get('id'), str):
+                                stream_cid = evt['id']
+                            if isinstance(evt.get('model'), str) and evt['model']:
+                                model_name = evt['model']
+                            if isinstance(evt.get('created'), int):
+                                stream_created = evt['created']
+                            if isinstance(evt.get('usage'), dict) and evt['usage']:
+                                usage = evt['usage']
+                            chs = evt.get('choices') or []
+                            if not chs or not isinstance(chs[0], dict):
+                                continue
+                            ch0 = chs[0]
+                            if ch0.get('finish_reason') is not None:
+                                finish_reason = ch0.get('finish_reason')
+                            delta = ch0.get('delta') or {}
+                            if isinstance(delta, dict):
+                                r_piece = delta.get('reasoning_content')
+                                if not isinstance(r_piece, str) or not r_piece:
+                                    r_piece = delta.get('reasoning')
+                                if isinstance(r_piece, str) and r_piece:
+                                    reasoning_parts.append(r_piece)
+                                    _ensure_sse_headers()
+                                    out_delta: dict[str, Any] = {'reasoning_content': r_piece}
+                                    if not role_sent:
+                                        out_delta['role'] = 'assistant'
+                                        role_sent = True
+                                    out_evt = {
+                                        'id': stream_cid,
+                                        'object': 'chat.completion.chunk',
+                                        'created': stream_created,
+                                        'model': model_name,
+                                        'choices': [{'index': 0, 'delta': out_delta, 'finish_reason': None}],
+                                    }
+                                    self.wfile.write(f'data: {json.dumps(out_evt, ensure_ascii=False)}\n\n'.encode('utf8'))
+                                    self.wfile.flush()
+                                c_piece = delta.get('content')
+                                if isinstance(c_piece, str) and c_piece:
+                                    content_parts.append(c_piece)
+                except Exception:
+                    state.inc('fallbacks')
+                    if headers_sent:
+                        fb_payload = _make_post_thinking_reply_payload(
+                            payload, messages, ''.join(reasoning_parts), keep_tools=True,
+                        )
+                        fb_bytes = json.dumps(fb_payload, ensure_ascii=False).encode('utf8')
+                        return self._forward_raw(
+                            'POST', self.path, fb_bytes, req_headers, True,
+                            recover_tools=tools, has_skill_split=has_skill_split,
+                            headers_already_sent=True, sse_cid=stream_cid,
+                        )
+                    return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream, recover_tools=tools, has_skill_split=has_skill_split)
+                streamed_reasoning = ''.join(reasoning_parts)
+                content = ''.join(content_parts)
+            else:
+                try:
+                    with resp_anyof:
+                        rjson = json.load(resp_anyof)
+                except Exception:
+                    state.inc('fallbacks')
+                    return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream, recover_tools=tools, has_skill_split=has_skill_split)
+                choice = (rjson.get('choices') or [{}])[0]
+                finish_reason = choice.get('finish_reason')
+                msg_obj = choice.get('message') or {}
+                content = msg_obj.get('content') or ''
+                r_raw = msg_obj.get('reasoning_content') or msg_obj.get('reasoning') or ''
+                streamed_reasoning = r_raw if isinstance(r_raw, str) else ''
+                model_name = rjson.get('model') or model_name
+                usage = rjson.get('usage') or {}
+
+            extracted_think, json_content = _split_content_thinking(content)
+            extra_reasoning = extracted_think if (extracted_think and not streamed_reasoning) else ''
+            all_reasoning = streamed_reasoning or extra_reasoning
+
+            def _fallback_after_anyof() -> None:
                 state.inc('fallbacks')
+                if is_stream and headers_sent:
+                    fb_payload = _make_post_thinking_reply_payload(
+                        payload, messages, all_reasoning, keep_tools=True,
+                    )
+                    fb_bytes = json.dumps(fb_payload, ensure_ascii=False).encode('utf8')
+                    return self._forward_raw(
+                        'POST', self.path, fb_bytes, req_headers, True,
+                        recover_tools=tools, has_skill_split=has_skill_split,
+                        headers_already_sent=True, sse_cid=stream_cid,
+                    )
                 return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream, recover_tools=tools, has_skill_split=has_skill_split)
 
-            content = (choice.get('message') or {}).get('content') or ''
+            if finish_reason == 'length':
+                return _fallback_after_anyof()
+
             try:
-                parsed = json.loads(content)
+                parsed = json.loads(json_content)
                 if parsed.get('mode') == 'chat':
                     raw_calls = []
                 elif parsed.get('mode') == 'tools' and isinstance(parsed.get('calls'), list):
@@ -1311,8 +1639,7 @@ def make_handler(state: StrictProxyState):
                 else:
                     raise ValueError('Invalid mode/calls payload')
             except Exception:
-                state.inc('fallbacks')
-                return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream, recover_tools=tools, has_skill_split=has_skill_split)
+                return _fallback_after_anyof()
 
             local_stats = {'capped_skill': 0, 'capped_shell': 0, 'capped_mixed': 0, 'blocked_browser': 0, 'parallel_batches': 0}
             tool_calls, blocked_notes = normalize_and_cap_calls(raw_calls, valid_names, has_skill_split, local_stats)
@@ -1320,42 +1647,85 @@ def make_handler(state: StrictProxyState):
                 if v:
                     state.inc(k, v)
 
-            model_name = rjson.get('model') or payload.get('model') or ''
-            usage = rjson.get('usage') or {}
-
             if blocked_notes and not tool_calls:
                 refusal = 'Blocked by Veil strict safety policy: ' + '; '.join(blocked_notes)
                 if is_stream:
-                    data = format_sse_text(model_name, refusal)
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
-                    self.send_header('Cache-Control', 'no-cache')
-                    self.send_header('Connection', 'close')
-                    self.end_headers()
-                    self.wfile.write(data)
+                    already_streamed_role = headers_sent
+                    _ensure_sse_headers()
+                    if extra_reasoning and not already_streamed_role:
+                        r_evt = {
+                            'id': stream_cid, 'object': 'chat.completion.chunk', 'created': stream_created, 'model': model_name,
+                            'choices': [{'index': 0, 'delta': {'role': 'assistant', 'reasoning_content': extra_reasoning}, 'finish_reason': None}],
+                        }
+                        self.wfile.write(f'data: {json.dumps(r_evt, ensure_ascii=False)}\n\n'.encode('utf8'))
+                        already_streamed_role = True
+                    c1_delta: dict[str, Any] = {'content': refusal}
+                    if not already_streamed_role:
+                        c1_delta['role'] = 'assistant'
+                    c1 = {
+                        'id': stream_cid, 'object': 'chat.completion.chunk', 'created': stream_created, 'model': model_name,
+                        'choices': [{'index': 0, 'delta': c1_delta, 'finish_reason': None}],
+                    }
+                    c2 = {
+                        'id': stream_cid, 'object': 'chat.completion.chunk', 'created': stream_created, 'model': model_name,
+                        'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}],
+                    }
+                    self.wfile.write(f'data: {json.dumps(c1, ensure_ascii=False)}\n\ndata: {json.dumps(c2, ensure_ascii=False)}\n\ndata: [DONE]\n\n'.encode('utf8'))
                     self.wfile.flush()
                     self.close_connection = True
                     return
-                return self._send_json(200, make_text_completion(model_name, refusal, usage))
+                return self._send_json(200, make_text_completion(model_name, refusal, usage, reasoning_content=all_reasoning))
 
             if tool_calls:
                 state.inc('anyof_calls')
                 if is_stream:
-                    data = format_sse_tool_calls(model_name, tool_calls, usage)
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
-                    self.send_header('Cache-Control', 'no-cache')
-                    self.send_header('Connection', 'close')
-                    self.end_headers()
+                    already_streamed_role = headers_sent
+                    _ensure_sse_headers()
+                    data = format_sse_tool_calls(
+                        model_name,
+                        tool_calls,
+                        usage,
+                        reasoning_content='' if already_streamed_role else all_reasoning,
+                        cid=stream_cid,
+                        created=stream_created,
+                        include_role=not already_streamed_role,
+                    )
                     self.wfile.write(data)
                     self.wfile.flush()
                     self.close_connection = True
                     return
-                return self._send_json(200, make_tool_calls_completion(model_name, tool_calls, usage))
+                return self._send_json(200, make_tool_calls_completion(model_name, tool_calls, usage, reasoning_content=all_reasoning))
 
             # Empty calls == [] -> unconstrained streaming reply.
-            # After a tool result, keep native tools enabled so a thinking follow-up never leaks raw <tool_call> XML text.
             state.inc('anyof_empty')
+            if all_reasoning:
+                # Thinking already ran (and streamed live when is_stream): write the final answer without double-thinking!
+                if is_stream and extra_reasoning and not headers_sent:
+                    _ensure_sse_headers()
+                    r_evt = {
+                        'id': stream_cid, 'object': 'chat.completion.chunk', 'created': stream_created, 'model': model_name,
+                        'choices': [{'index': 0, 'delta': {'role': 'assistant', 'reasoning_content': extra_reasoning}, 'finish_reason': None}],
+                    }
+                    self.wfile.write(f'data: {json.dumps(r_evt, ensure_ascii=False)}\n\n'.encode('utf8'))
+                    self.wfile.flush()
+                reply_payload = _make_post_thinking_reply_payload(
+                    payload, messages, all_reasoning, keep_tools=False,
+                )
+                reply_bytes = json.dumps(reply_payload, ensure_ascii=False).encode('utf8')
+                return self._forward_raw(
+                    'POST',
+                    self.path,
+                    reply_bytes,
+                    req_headers,
+                    is_stream,
+                    recover_tools=tools,
+                    has_skill_split=has_skill_split,
+                    headers_already_sent=headers_sent,
+                    sse_cid=stream_cid if headers_sent else None,
+                    prepend_reasoning='' if is_stream else all_reasoning,
+                )
+
+            # No thinking happened during anyOf (e.g., Thinking: Off or engine skipped thinking) -> normal unconstrained reply.
             reply_payload = dict(payload)
             after_tool = bool(messages) and str((messages[-1] or {}).get('role', '')).lower() == 'tool'
             if not state.fallback_keep_tools and not after_tool:
