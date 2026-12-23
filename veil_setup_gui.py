@@ -578,7 +578,7 @@ class VeilSetupApp:
         ).pack(anchor='w')
         tk.Checkbutton(
             c5,
-            text='Keep timestamped .backup folder when updating an existing installation',
+            text='Keep latest .backup folder when updating (older backups are pruned automatically)',
             variable=self.keep_backup_var,
             bg=CARD,
             fg=FG,

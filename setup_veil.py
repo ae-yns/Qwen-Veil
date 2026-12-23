@@ -1180,13 +1180,98 @@ def _read_existing_ui_cfg(dst: Path) -> dict | None:
     return None
 
 
+_MANAGED_SKILLS = set(LOCAL) | {'agent-browser'}
+_QWEN_EPHEMERAL_ITEMS = {
+    'cache',
+    'debug',
+    'tmp',
+    'daemon',
+    'serve',
+    'scratch-workspaces',
+    'review-backups',
+    'settings.json',
+    'skills',
+    'qwen-review-v4.py',
+    'qwen-alert-chime.wav',
+}
+_BROWSER_LOCK_IGNORE = shutil.ignore_patterns(
+    'SingletonLock',
+    'SingletonSocket',
+    'SingletonCookie',
+    'lockfile',
+    'LOCK',
+)
+
+
 def _carry_forward_user_data(backup: Path, dst: Path) -> None:
-    """Copy user private directories and preferences forward after a verified atomic swap."""
-    for rel in ('Conversations', 'Workspace', 'Window', 'Window-UI', 'Window-WV2'):
+    """Copy all user chats, memories, instructions, custom skills, workspaces, and preferences forward after swap."""
+    for rel in ('Conversations', 'Workspace'):
         src_dir = backup / rel
         if src_dir.is_dir():
-            dst_dir = dst / rel
-            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+            shutil.copytree(src_dir, dst / rel, dirs_exist_ok=True, ignore_dangling_symlinks=True)
+
+    for rel in ('Window', 'Window-UI', 'Window-WV2', 'Profile/AppData/Roaming/com.alibaba.qwen-code'):
+        src_dir = backup / rel
+        if src_dir.is_dir():
+            shutil.copytree(
+                src_dir,
+                dst / rel,
+                dirs_exist_ok=True,
+                ignore=_BROWSER_LOCK_IGNORE,
+                ignore_dangling_symlinks=True,
+            )
+
+    # Carry forward all Qwen user data in Profile/.qwen (projects, conversations, sessions,
+    # memories, QWEN.md, file-history, artifacts, tasks, teams, extensions, future user dirs)
+    # while skipping transient daemon/cache/log items and Veil-managed files.
+    old_qwen = backup / 'Profile/.qwen'
+    new_qwen = dst / 'Profile/.qwen'
+    if old_qwen.is_dir():
+        new_qwen.mkdir(parents=True, exist_ok=True)
+        for entry in old_qwen.iterdir():
+            name = entry.name
+            if name.startswith('.') or name in _QWEN_EPHEMERAL_ITEMS:
+                continue
+            if name.lower().endswith(('.log', '.bak', '.tmp', '.lock')):
+                continue
+            target = new_qwen / name
+            if entry.is_dir():
+                shutil.copytree(entry, target, dirs_exist_ok=True, ignore_dangling_symlinks=True)
+            elif entry.is_file():
+                copy(entry, target)
+
+        # Carry forward any custom user-added skills without overwriting Veil's managed skills
+        old_skills = old_qwen / 'skills'
+        if old_skills.is_dir():
+            new_skills = new_qwen / 'skills'
+            for entry in old_skills.iterdir():
+                if entry.name in _MANAGED_SKILLS:
+                    continue
+                target_skill = new_skills / entry.name
+                if target_skill.exists():
+                    continue
+                if entry.is_dir():
+                    shutil.copytree(entry, target_skill, dirs_exist_ok=True, ignore_dangling_symlinks=True)
+                elif entry.is_file():
+                    copy(entry, target_skill)
+
+        # Merge user preferences in Profile/.qwen/settings.json (e.g. mcpServers, ui, tools)
+        # while keeping Veil's newly generated $version, hooks, and model selection.
+        old_qset = old_qwen / 'settings.json'
+        new_qset = new_qwen / 'settings.json'
+        if old_qset.is_file() and new_qset.is_file():
+            try:
+                prev_cfg = json.loads(old_qset.read_text('utf8'))
+                curr_cfg = json.loads(new_qset.read_text('utf8'))
+                if isinstance(prev_cfg, dict) and isinstance(curr_cfg, dict):
+                    merged = dict(prev_cfg)
+                    merged['$version'] = curr_cfg.get('$version', 4)
+                    merged['hooks'] = curr_cfg.get('hooks', {})
+                    merged['model'] = curr_cfg.get('model', prev_cfg.get('model'))
+                    config(new_qset, merged)
+            except (OSError, ValueError):
+                pass
+
     for rel in (
         'Profile/Qwen4-Local/STRICT_TOOLS',
         'Profile/Desktop/qwen/Management/Notifications.enabled',
@@ -1194,6 +1279,22 @@ def _carry_forward_user_data(backup: Path, dst: Path) -> None:
         src_file = backup / rel
         if src_file.is_file():
             copy(src_file, dst / rel)
+
+    # Preserve Isolated Brave user profile and permission flags when browser component remains enabled
+    if (dst / 'Profile/Qwen4-Local/Browser').is_dir():
+        old_brave_prof = backup / 'Profile/Qwen4-Local/Browser/BraveProfile'
+        if old_brave_prof.is_dir():
+            shutil.copytree(
+                old_brave_prof,
+                dst / 'Profile/Qwen4-Local/Browser/BraveProfile',
+                dirs_exist_ok=True,
+                ignore=_BROWSER_LOCK_IGNORE,
+                ignore_dangling_symlinks=True,
+            )
+        for fname in ('AUTO_SAVE', 'FULL_ACCESS', 'DESTINATION'):
+            src_file = backup / 'Profile/Qwen4-Local/Browser' / fname
+            if src_file.is_file():
+                copy(src_file, dst / 'Profile/Qwen4-Local/Browser' / fname)
 
 
 def _remove_tree_quiet(path: Path) -> None:
@@ -1203,6 +1304,39 @@ def _remove_tree_quiet(path: Path) -> None:
         shutil.rmtree(path)
     except OSError as exc:
         print(f'Warning: could not remove temporary folder {path}: {exc}', file=sys.stderr)
+
+
+def _prune_old_backups(dst: Path, keep: int = 1) -> list[Path]:
+    """Remove older verified .backup-* siblings of dst so updates never accumulate on disk."""
+    keep = max(0, int(keep))
+    prefix = f'{dst.name}.backup-'
+    verified: list[Path] = []
+    if not dst.parent.is_dir():
+        return []
+    for cand in dst.parent.iterdir():
+        if not cand.is_dir() or not cand.name.startswith(prefix):
+            continue
+        if cand.is_symlink() or (hasattr(cand, 'is_junction') and cand.is_junction()):
+            continue
+        marker = cand / MARK
+        if not marker.is_file():
+            continue
+        try:
+            data = json.loads(marker.read_text('utf8'))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get('veil') == 1 and data.get('root') == str(dst):
+            verified.append(cand)
+    # Timestamp suffix YYYYMMDD-HHMMSS-ffffff sorts newest-first in reverse lexicographical order
+    verified.sort(key=lambda p: p.name, reverse=True)
+    removed: list[Path] = []
+    for stale in verified[keep:]:
+        try:
+            shutil.rmtree(stale)
+            removed.append(stale)
+        except OSError as exc:
+            print(f'Warning: could not prune old backup {stale}: {exc}', file=sys.stderr)
+    return removed
 
 
 def _rename_with_retry(src: Path, dst: Path, retries: int = 8, delay: float = 0.25) -> None:
@@ -1225,6 +1359,7 @@ def build(
     *,
     allow_update: bool = False,
     keep_backup: bool = True,
+    max_backups: int = 1,
     install_deps: bool = True,
     stage_parent: Path | None = None,
     ui_browser: str | None = None,
@@ -1546,9 +1681,15 @@ def build(
                 )
             else:
                 if keep_backup:
-                    print(f'Carried forward Conversations, Workspace, Window/Window-UI, ui.json, engine.json, and STRICT_TOOLS.\nPrevious install kept at: {backup}')
+                    pruned = _prune_old_backups(dst, keep=max(1, int(max_backups)))
+                    print(f'Carried forward chats, memories, QWEN.md, custom skills, MCP settings, Workspace, Window state, ui.json, engine.json, and STRICT_TOOLS.\nPrevious install kept at: {backup}')
+                    if pruned:
+                        print(f'Pruned {len(pruned)} older backup folder(s): ' + ', '.join(p.name for p in pruned))
                 else:
                     _remove_tree_quiet(backup)
+                    pruned = _prune_old_backups(dst, keep=0)
+                    if pruned:
+                        print(f'Pruned {len(pruned)} older backup folder(s): ' + ', '.join(p.name for p in pruned))
                     backup = None
         else:
             _rename_with_retry(stage, dst, retries=8, delay=0.3)
@@ -1668,7 +1809,8 @@ def main() -> None:
     p.add_argument('--models', help='Comma-separated additional model IDs to include in the model switcher')
     p.add_argument('--no-auto-sync-models', action='store_true', help='Disable automatic /v1/models sync on launch and in Temporary Chat')
     p.add_argument('--update', action='store_true', help='Safely update an existing Veil installation via disposable staging + atomic swap')
-    p.add_argument('--no-keep-backup', action='store_true', help='Remove the timestamped backup after successful --update and data carry-forward')
+    p.add_argument('--no-keep-backup', action='store_true', help='Remove timestamped backups after successful --update and data carry-forward')
+    p.add_argument('--keep-backups', type=int, default=1, help='Number of recent .backup-* folders to retain after update (default: 1; older backups are pruned automatically)')
     p.add_argument('--ui-browser', choices=list(UI_BROWSER_CHOICES), help='UI window host (default: webview2 = native desktop window; fallback auto/brave/edge)')
     p.add_argument('--no-offline-ui-lock', action='store_true', help='Disable the default non-loopback network/DNS block on the UI window')
     p.add_argument('--no-cloudflare-cookie-exception', action='store_true', help='Skip the Cloudflare challenge cookie exception in Isolated Brave')
@@ -1768,7 +1910,8 @@ def main() -> None:
                     model,
                     features,
                     allow_update=a.update,
-                    keep_backup=not a.no_keep_backup,
+                    keep_backup=(not a.no_keep_backup and a.keep_backups > 0),
+                    max_backups=max(0, a.keep_backups),
                     ui_browser=ui_browser,
                     offline_ui_lock=offline_ui_lock,
                     cloudflare_cookie_exception=cloudflare_cookie_exception,
@@ -1788,7 +1931,8 @@ def main() -> None:
                 model,
                 features,
                 allow_update=a.update,
-                keep_backup=not a.no_keep_backup,
+                keep_backup=(not a.no_keep_backup and a.keep_backups > 0),
+                max_backups=max(0, a.keep_backups),
                 ui_browser=ui_browser,
                 offline_ui_lock=offline_ui_lock,
                 cloudflare_cookie_exception=cloudflare_cookie_exception,
