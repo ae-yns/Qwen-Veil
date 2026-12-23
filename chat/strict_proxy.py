@@ -534,6 +534,9 @@ def _merge_system_addendum(messages: list[dict[str, Any]], addendum: str) -> lis
             if isinstance(c, str):
                 out[i] = {**m, 'content': addendum + '\n\n' + c}
                 return out
+            if isinstance(c, list):
+                out[i] = {**m, 'content': [{'type': 'text', 'text': addendum + '\n\n'}] + list(c)}
+                return out
     return [{'role': 'system', 'content': addendum}] + out
 
 
@@ -545,21 +548,26 @@ def _extract_thinking_controls(payload: dict[str, Any]) -> tuple[bool, dict[str,
     """
     tkw = payload.get('chat_template_kwargs') if isinstance(payload.get('chat_template_kwargs'), dict) else {}
     reasoning = payload.get('reasoning') if isinstance(payload.get('reasoning'), dict) else {}
+    thinking = payload.get('thinking') if isinstance(payload.get('thinking'), dict) else {}
     raw_effort = (
         tkw.get('reasoning_effort')
         or payload.get('reasoning_effort')
         or reasoning.get('effort')
     )
     effort_str = str(raw_effort).strip().lower() if isinstance(raw_effort, str) else ''
+    thinking_type = str(thinking.get('type', '')).strip().lower() if isinstance(thinking.get('type'), str) else ''
 
     explicit_off = (
         payload.get('enable_thinking') is False
         or payload.get('reasoning') is False
+        or payload.get('thinking') is False
         or reasoning.get('enabled') is False
+        or thinking_type in ('disabled', 'off', 'none', 'false')
         or tkw.get('enable_thinking') is False
         or tkw.get('thinking') is False
-        or effort_str in ('off', 'none', 'disabled', 'false', 'no_think')
+        or effort_str in ('off', 'none', 'minimal', 'disabled', 'false', 'no_think')
         or payload.get('reasoning_budget') == 0
+        or payload.get('thinking_budget') == 0
     )
     if explicit_off:
         return False, {'chat_template_kwargs': {'enable_thinking': False}}
@@ -569,10 +577,14 @@ def _extract_thinking_controls(payload: dict[str, Any]) -> tuple[bool, dict[str,
         fwd['reasoning_effort'] = payload['reasoning_effort']
     if isinstance(payload.get('reasoning'), dict) and payload['reasoning']:
         fwd['reasoning'] = copy.deepcopy(payload['reasoning'])
+    if isinstance(payload.get('thinking'), dict) and payload['thinking']:
+        fwd['thinking'] = copy.deepcopy(payload['thinking'])
     if payload.get('enable_thinking') is True:
         fwd['enable_thinking'] = True
     if payload.get('reasoning_budget') is not None:
         fwd['reasoning_budget'] = payload['reasoning_budget']
+    if payload.get('thinking_budget') is not None:
+        fwd['thinking_budget'] = payload['thinking_budget']
     if tkw:
         fwd['chat_template_kwargs'] = copy.deepcopy(tkw)
     return True, fwd
@@ -581,7 +593,7 @@ def _extract_thinking_controls(payload: dict[str, Any]) -> tuple[bool, dict[str,
 def _strip_thinking_controls_for_nothink(payload: dict[str, Any]) -> dict[str, Any]:
     """Return a payload copy configured for non-thinking without conflicting effort keys."""
     out = dict(payload)
-    for key in ('reasoning_effort', 'reasoning', 'reasoning_budget', 'enable_thinking'):
+    for key in ('reasoning_effort', 'reasoning', 'reasoning_budget', 'thinking_budget', 'thinking', 'enable_thinking'):
         out.pop(key, None)
     tkw = dict(out.get('chat_template_kwargs')) if isinstance(out.get('chat_template_kwargs'), dict) else {}
     tkw.pop('reasoning_effort', None)
@@ -1295,6 +1307,16 @@ def make_handler(state: StrictProxyState):
                             if not delta and ch0.get('finish_reason') is None and not evt.get('usage'):
                                 continue
                         if ch0.get('finish_reason') is not None:
+                            if isinstance(delta, dict) and delta:
+                                content_evt = {
+                                    'id': last_cid,
+                                    'object': evt.get('object', 'chat.completion.chunk'),
+                                    'created': last_created,
+                                    'model': last_model,
+                                    'choices': [{'index': ch0.get('index', 0), 'delta': delta, 'finish_reason': None}],
+                                }
+                                _emit_sse(content_evt)
+                                ch0['delta'] = {}
                             _flush_pending(evt)
                         else:
                             _emit_sse(evt)
@@ -1435,14 +1457,14 @@ def make_handler(state: StrictProxyState):
                 if isinstance(t, dict)
             )
             thinking_enabled, think_fields = _extract_thinking_controls(payload)
-            raw_max = payload.get('max_tokens')
-            orig_max = int(raw_max) if isinstance(raw_max, (int, float)) and int(raw_max) > 0 else 0
-            if thinking_enabled:
-                # Preserve generous output budget for Low / High / Extra High reasoning + JSON call
-                router_max = orig_max if orig_max >= 16384 else 32768
-            else:
-                eff_max = orig_max or 2048
-                router_max = max(2048, min(eff_max, 8192)) if has_writer else max(512, min(eff_max, 1536))
+            raw_max = payload.get('max_completion_tokens')
+            if raw_max is None:
+                raw_max = payload.get('max_tokens')
+            orig_max = (
+                int(raw_max)
+                if isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool) and int(raw_max) > 0
+                else 0
+            )
 
             forced_name = (tool_choice.get('function') or {}).get('name') if isinstance(tool_choice, dict) and tool_choice.get('type') == 'function' else None
             tool_summary = _format_tool_summary(tools, forced_name)
@@ -1459,7 +1481,6 @@ def make_handler(state: StrictProxyState):
                 'model': payload.get('model'),
                 'messages': _merge_system_addendum(messages, sys_add),
                 'stream': use_stream_anyof,
-                'max_tokens': router_max,
                 'response_format': {
                     'type': 'json_schema',
                     'json_schema': {'name': 'veil_strict_calls', 'strict': True, 'schema': schema},
@@ -1468,11 +1489,19 @@ def make_handler(state: StrictProxyState):
             if use_stream_anyof and isinstance(payload.get('stream_options'), dict):
                 anyof_payload['stream_options'] = copy.deepcopy(payload['stream_options'])
             if thinking_enabled:
+                # Let the upstream server (e.g., Basalt) decide context/thinking ceiling unless the caller explicitly set one.
+                if payload.get('max_completion_tokens') is not None:
+                    anyof_payload['max_completion_tokens'] = payload['max_completion_tokens']
+                if payload.get('max_tokens') is not None:
+                    anyof_payload['max_tokens'] = payload['max_tokens']
                 # Preserve caller's sampling params (or let engine use its thinking defaults; never force temp=0)
                 for skey in ('temperature', 'top_p', 'top_k', 'min_p', 'presence_penalty', 'repetition_penalty'):
                     if payload.get(skey) is not None:
                         anyof_payload[skey] = payload[skey]
             else:
+                eff_max = orig_max or 2048
+                router_max = max(2048, min(eff_max, 8192)) if has_writer else max(512, min(eff_max, 1536))
+                anyof_payload['max_tokens'] = router_max
                 anyof_payload['temperature'] = 0
             anyof_payload.update(think_fields)
 
