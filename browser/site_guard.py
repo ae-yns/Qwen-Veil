@@ -49,23 +49,26 @@ def stop(profile):
 def decide(x,main,policy):
  is_resp=('responseStatusCode' in x) or ('responseErrorReason' in x)
  if 'responseErrorReason' in x and 'responseStatusCode' not in x:return
+ url=x['request']['url']
+ method=x['request']['method']
+ if method=='GET' and url in ('brave://downloads/','chrome://downloads/'):return False
  if main:
-  url=x['request']['url']
   policy.site(url)
-  method=x['request']['method']
   if not is_resp:
    if method!='GET':policy.submit(url,method)
    else:policy.sensitive(url)
  if 'responseStatusCode' in x and x['responseStatusCode'] not in (204,301,302,303,304,307,308):
-  return policy.response(x['request']['url'],x.get('responseHeaders',[]),status=x['responseStatusCode'])
+  headers=x.get('responseHeaders',[])
+  if not main:
+   disp=next((h['value'].lower() for h in headers if h['name'].lower()=='content-disposition'),'')
+   if disp.partition(';')[0].strip()!='attachment':return False
+  return policy.response(url,headers,status=x['responseStatusCode'])
 import base64,select,re,tempfile
 from email.message import Message
-from urllib.parse import urlsplit,unquote
+from urllib.parse import urldefrag,urlsplit,unquote
 def mode(profile):
  import navigation
  return 'autosave' if auto() else navigation.full_access_mode(profile)
-def native(profile):
- return mode(profile) in ('persistent','session')
 def marker(profile):
  import session_memory as sm
  key=(profile/'DevToolsActivePort').read_text()
@@ -98,25 +101,26 @@ def suggestion(x):
  if not name or os.path.isreserved(name) or name.casefold() in ('desktop.ini','autorun.inf'):return 'download.bin'
  return name
 def choose(name):
- import tkinter as tk
+ from brave_panel import gui
  from tkinter import filedialog
- root=tk.Tk()
+ root=gui()
  try:
   root.withdraw()
   root.attributes('-topmost',True)
-  result=filedialog.asksaveasfilename(parent=root,title='Save approved download under a new name',initialfile=name,confirmoverwrite=False)
+  try:init_dir=default_folder()
+  except Exception:init_dir=_real_home()
+  result=filedialog.asksaveasfilename(parent=root,title='Save approved download under a new name',initialdir=init_dir,initialfile=name,confirmoverwrite=False)
   if not result:raise PermissionError()
   dest=Path(result)
-  if dest.exists() or not dest.is_absolute() or dest.drive.startswith('\\') or os.path.isreserved(str(dest)):raise PermissionError()
+  folder(dest.parent)
+  if os.path.lexists(dest) or ':' in dest.name or os.path.isreserved(dest.name):raise FileExistsError()
   return dest
  finally:root.destroy()
-def save_stream(w,sid,x,dest,selected,reader=None,expected=None):
- request=x['requestId']
+def save_stream(w,sid,dest,selected,reader,expected):
  def ensure():
   w.check()
   if mode(w.policy.profile)!=selected or sid not in w.frames:raise PermissionError()
  ensure()
- handle=None if reader else w.rpc('Fetch.takeResponseBodyAsStream',sid,requestId=request)['stream']
  tmp=None
  try:
   with tempfile.NamedTemporaryFile(dir=dest.parent,prefix='.qwen-',suffix='.part',delete=False) as f:
@@ -124,30 +128,41 @@ def save_stream(w,sid,x,dest,selected,reader=None,expected=None):
    with open(str(tmp)+':Zone.Identifier','wb') as zone:zone.write(b'[ZoneTransfer]\r\nZoneId=3\r\n')
    while True:
     ensure()
-    r=reader(f.tell()) if reader else w.rpc('IO.read',sid,handle=handle,size=262144)
+    r=reader(f.tell())
     data=r['data']
     f.write(base64.b64decode(data,validate=True) if r.get('base64Encoded') else data.encode())
-    if expected is not None and f.tell()>expected:raise ValueError()
+    if f.tell()>expected:raise ValueError()
+    note(w.policy,f'Downloading {dest.name}: {f.tell():,} / {expected:,} bytes ({expected-f.tell():,} bytes left)')
     if r.get('eof'):break
     if not data:raise ValueError()
-   if expected is not None and f.tell()!=expected:raise ValueError()
+   if f.tell()!=expected:raise ValueError()
   ensure()
   tmp.rename(dest)
   tmp=None
  finally:
   if tmp:tmp.unlink(missing_ok=True)
-  if handle:w.send('IO.close',sid,handle=handle)
 
 AUTO=Path(__file__).resolve().with_name('AUTO_SAVE')
 def auto():
  try:return AUTO.read_bytes()==b'on\n'
  except OSError:return False
+def _real_home():
+ return os.environ.get('VEIL_WINDOWS_HOME') or os.environ.get('QWEN_REAL_USERPROFILE') or str(Path.home())
 def default_folder():
  import winreg
- with winreg.OpenKey(winreg.HKEY_CURRENT_USER,r'Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders') as key:
-  return os.path.expandvars(winreg.QueryValueEx(key,'{374DE290-123F-4565-9164-39C4925E467B}')[0].replace('%USERPROFILE%',os.environ.get('VEIL_WINDOWS_HOME',str(Path.home()))))
+ home=_real_home()
+ try:
+  with winreg.OpenKey(winreg.HKEY_CURRENT_USER,r'Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders') as key:
+   raw=winreg.QueryValueEx(key,'{374DE290-123F-4565-9164-39C4925E467B}')[0]
+   val=re.sub(r'%USERPROFILE%',lambda _:home,raw,flags=re.I)
+   p=Path(os.path.expandvars(val))
+   if p.is_dir():return str(p)
+ except OSError:pass
+ return str(Path(home)/'Downloads')
 def folder(value):
- p=Path(value)
+ s=str(value)
+ if s=='~' or s.startswith(('~/','~\\')):s=_real_home()+s[1:]
+ p=Path(s)
  if not p.is_absolute() or not re.fullmatch('[a-zA-Z]:',p.drive) or ':' in str(p)[2:] or '..' in p.parts:raise ValueError('Use an absolute local folder')
  if ctypes.windll.kernel32.GetDriveTypeW(str(p.anchor)) not in (2,3):raise ValueError('Local drives only')
  for part in [*reversed(p.parents),p]:
@@ -165,15 +180,6 @@ def destination(profile,value=None):
    if len(data)>4000:raise ValueError('Folder name too long')
    mem[32:4032]=data.ljust(4000,b'\0')
   return folder(mem[32:4032].rstrip(b'\0').decode() or default_folder())
-def automatic(policy,name):
- base=destination(policy.profile)
- proposed=base/name
- for i in range(10000):
-  candidate=proposed if not i else base/f'{proposed.stem} ({i}){proposed.suffix}'
-  if not os.path.lexists(candidate):return candidate
- raise FileExistsError()
-
-
 CAPTURE=r'''(()=>{
  if(window!==top||location.protocol!=='https:'||window.__qwenReadLocalFile)return;
  const files=new Map(),seen=new WeakSet();let next=0,total=0;
@@ -204,7 +210,9 @@ CAPTURE=r'''(()=>{
 class Watch:
  def __init__(self,ws,policy,ready,check):
   self.ws,self.policy,self.ready,self.check=ws,policy,ready,check
-  self.seq=0;self.pending={};self.frames={};self.targets={};self.enabled=set();self.loaded=set();self.primary=None;self.started=False;self.downloads={}
+  self.seq=0;self.pending={};self.frames={};self.targets={};self.enabled=set();self.loaded=set();self.primary=None;self.started=False
+  self.downloads={}
+  self.approved_pending={}
  def send(self,method,sid=None,**params):
   self.seq+=1
   v=dict(id=self.seq,method=method,params=params)
@@ -215,11 +223,29 @@ class Watch:
   self.behavior=None
   self.queue=[];self.contexts={}
   self.sync()
+ def _prune_pending(self):
+  now=time.monotonic()
+  selected=mode(self.policy.profile)
+  self.approved_pending={key:(m,expires) for key,(m,expires) in self.approved_pending.items() if m==selected and expires>now}
+ def set_behavior(self,target,wait=False):
+  if self.behavior==target:return
+  params=dict(behavior=target[0],eventsEnabled=True)
+  if target[1]:params['downloadPath']=target[1]
+  if wait:self.rpc('Browser.setDownloadBehavior',None,**params)
+  else:self.send('Browser.setDownloadBehavior',**params)
+  self.behavior=target
  def sync(self):
-  target='default' if native(self.policy.profile) else 'deny'
-  if self.behavior!=target:
-   self.behavior=target
-   self.send('Browser.setDownloadBehavior',behavior=target,eventsEnabled=True)
+  self._prune_pending()
+  m=mode(self.policy.profile)
+  if m=='autosave':
+   try:target=('allow',str(destination(self.policy.profile)))
+   except (ValueError,OSError):target=('deny',None)
+  # Brave may resolve the target and open Save As after downloadWillBegin.
+  elif m in ('persistent','session') or self.approved_pending or any(approved for _,approved in self.downloads.values()):
+   target=('default',None)
+  else:
+   target=('deny',None)
+  self.set_behavior(target)
  def rpc(self,method,sid,**params):
   self.send(method,sid,**params)
   ident=self.seq
@@ -239,7 +265,7 @@ class Watch:
    self.ws.settimeout(old)
  def generated(self,sid,x):
   import navigation
-  if native(self.policy.profile) or sid not in self.frames:return
+  if mode(self.policy.profile) in ('persistent','session','autosave') or sid not in self.frames:return
   ctx=x['executionContextId']
   info=json.loads(x['payload'])
   idx=info['id']
@@ -254,61 +280,51 @@ class Watch:
   try:
    size=info['size']
    if type(size)!=int or not 0<=size<=134217728:raise ValueError()
-   title=re.sub(r'[^\w .()-]','_',str(info['name']))[:120] or 'download.bin'
-   self.download(sid,dict(requestId='',request=dict(url=source+'/'),responseStatusCode=200,responseHeaders=[dict(name='content-disposition',value='attachment; filename="'+title+'"')]),read,size)
+   title=re.sub(r'[^\w .()-]','_',str(info['name']))[:120].strip(' .')
+   if not title or os.path.isreserved(title) or title.casefold() in ('desktop.ini','autorun.inf'):title='download.bin'
+   selected=mode(self.policy.profile)
+   if selected in ('persistent','session','autosave'):return
+   navigation.approve('Allow this download?',f'File: {title}\nFrom: {source}\n\nChoose a local destination for this generated file.')
+   dest=choose(title)
+   save_stream(self,sid,dest,selected,read,size)
+   note(self.policy,f'Download saved: {dest} ({size:,} bytes)')
   finally:
    try:read(-1)
    except Exception:pass
- def download(self,sid,x,reader=None,expected=None):
-  if native(self.policy.profile):return
-  note(self.policy,'Download pending.')
-  try:
-   result=self.transfer(sid,x,reader,expected)
-   if result:note(self.policy,'Download saved. Verify the destination.')
-   return result
-  except Exception as err:
-   failure(self.policy,err)
-   raise
- def transfer(self,sid,x,reader,expected):
+ def approve_download(self,sid,x):
   import navigation
   profile=self.policy.profile
   selected=mode(profile)
   if selected in ('session','persistent'):return
   url=x['request']['url']
   source=navigation.origin(url)
-  headers={h['name'].lower():h['value'] for h in x.get('responseHeaders',[])}
-  if x.get('responseStatusCode')==206:
-   match=re.fullmatch(r'bytes 0-(\d+)/(\d+)',headers.get('content-range',''),re.I)
-   if not match or int(match[1])+1!=int(match[2]):raise ValueError()
-   expected=int(match[2])
-  elif x.get('responseStatusCode')!=200:raise ValueError()
-  if headers.get('content-encoding','identity').lower()=='identity' and 'content-length' in headers:
-   length=int(headers['content-length'])
-   if expected is not None and length!=expected:raise ValueError()
-   expected=length
   name=suggestion(x)
-  if not reader:self.policy.site(url)
+  self.policy.site(url)
   if selected=='autosave':
-   dest=automatic(self.policy,name)
-  else:
-   navigation.approve('Allow this download?',f'File: {name}\nFrom: {source}\n\nOnly this response. Choose a new filename in Save As.')
-   dest=choose(name)
-  save_stream(self,sid,x,dest,selected,reader,expected)
-  if not reader:self.send('Fetch.failRequest',sid,requestId=x['requestId'],errorReason='Aborted')
-  return True
+   self.set_behavior(('allow',str(destination(profile))),wait=True)
+   return
+  navigation.approve('Allow this download?',f'File: {name}\nFrom: {source}\n\nApprove to open Brave Save As and choose where to save.')
+  self.check()
+  if mode(profile)!=selected:raise PermissionError()
+  key=(x.get('frameId') or self.frames[sid],urldefrag(url).url)
+  self.set_behavior(('default',None),wait=True)
+  self.approved_pending[key]=(selected,time.monotonic()+10)
+  note(self.policy,f'Download approved: {name}. Choose a destination in Brave Save As.')
 
  def attach(self):
   self.send('Target.setAutoAttach',autoAttach=True,flatten=True,waitForDebuggerOnStart=True,filter=[{'type':'page','exclude':False},{'exclude':True}])
  def _drop(self,sid):
-  self.frames.pop(sid,None);self.targets.pop(sid,None);self.enabled.discard(sid);self.loaded.discard(sid)
+  frame=self.frames.pop(sid,None)
+  self.approved_pending={key:value for key,value in self.approved_pending.items() if key[0]!=frame}
+  self.targets.pop(sid,None);self.enabled.discard(sid);self.loaded.discard(sid)
   if self.primary==sid:self.primary=next(iter(self.frames),None)
  def process(self,e):
   sid=e.get('sessionId')
   if 'id' in e:
    method,sid=self.pending.pop(e['id'],('',None))
    if 'error' in e:
-    if method=='Browser.cancelDownload' and self.behavior=='deny':return
-    if method in ('Browser.setDownloadBehavior','Browser.cancelDownload','Target.setAutoAttach') or (not self.started and method in ('Fetch.enable','Page.getFrameTree','Runtime.runIfWaitingForDebugger')):
+    if method=='Browser.cancelDownload':return
+    if method in ('Browser.setDownloadBehavior','Target.setAutoAttach') or (not self.started and method in ('Fetch.enable','Page.getFrameTree','Runtime.runIfWaitingForDebugger')):
      raise RuntimeError('Cannot start navigation checks')
     if sid in self.frames and method in ('Fetch.enable','Page.getFrameTree','Runtime.runIfWaitingForDebugger'):
      msg=str(e['error'])
@@ -346,10 +362,38 @@ class Watch:
    except Exception as err:failure(self.policy,err)
    return
   if e['method']=='Browser.downloadWillBegin':
-   if not native(self.policy.profile):
-    self.send('Browser.cancelDownload',guid=x['guid'])
-    if not x.get('url','').startswith(('blob:','data:')):note(self.policy,'Native download blocked. Use a direct HTTPS file link.')
-   else:note(self.policy,'Brave Save As requested. Completion is not confirmed.')
+   self._prune_pending()
+   guid=x['guid']
+   fname=x.get('suggestedFilename') or 'download'
+   m=mode(self.policy.profile)
+   url=x.get('url','')
+   approved=self.approved_pending.pop((x.get('frameId'),urldefrag(url).url),None)
+   if not approved and m not in ('persistent','session','autosave'):
+    self.send('Browser.cancelDownload',guid=guid)
+    if not url.startswith(('blob:','data:')):note(self.policy,'Unapproved download blocked.')
+    return
+   self.downloads[guid]=(fname,approved is not None)
+   if m=='autosave':note(self.policy,f'Downloading (Auto-save): {fname}')
+   else:note(self.policy,f'Brave Save As requested: {fname}')
+   return
+  if e['method']=='Browser.downloadProgress':
+   guid=x.get('guid','')
+   st=x.get('state','')
+   rec=int(x.get('receivedBytes') or 0)
+   tot=int(x.get('totalBytes') or 0)
+   fp=x.get('filePath') or ''
+   download=self.downloads.get(guid)
+   if download is not None:
+    fname,_=download
+    if st=='inProgress':
+     progress=f'{rec:,} / {tot:,} bytes ({max(0,tot-rec):,} bytes left)' if tot>0 else f'{rec:,} bytes received (total unknown)'
+     note(self.policy,f'Downloading {fname}: {progress}')
+    elif st=='completed':
+     self.downloads.pop(guid,None)
+     note(self.policy,f'Download saved: {fp or fname} ({rec:,} bytes)')
+    elif st=='canceled':
+     self.downloads.pop(guid,None)
+     note(self.policy,f'Download canceled: {fname}')
    return
   if e['method']=='Target.attachedToTarget':
    s=x['sessionId']
@@ -366,7 +410,11 @@ class Watch:
    try:
     self.check()
     if sid not in self.frames:raise PermissionError()
-    if decide(x,main,self.policy) and self.download(sid,x):return
+    if decide(x,main,self.policy):
+     try:self.approve_download(sid,x)
+     except Exception as err:
+      failure(self.policy,err)
+      raise
     self.check()
    except Exception:
     self.send('Fetch.failRequest',sid,requestId=x['requestId'],errorReason='BlockedByClient')
@@ -376,11 +424,7 @@ class Watch:
     if main and x['request']['url']!='about:blank' and 'responseErrorReason' not in x:self.loaded.add(sid)
     if is_resp:self.send('Fetch.continueResponse',sid,requestId=x['requestId'])
     else:
-     args={}
-     headers=x['request'].get('headers',{})
-     if main and not native(self.policy.profile) and x['request']['method']=='GET' and any(k.lower()=='range' for k in headers):
-      args['headers']=[dict(name=k,value=v) for k,v in headers.items() if k.lower() not in ('range','if-range')]
-     self.send('Fetch.continueRequest',sid,requestId=x['requestId'],**args)
+     self.send('Fetch.continueRequest',sid,requestId=x['requestId'])
 def main():
  import browser as b,navigation as n
  profile=Path(sys.argv[1]) if len(sys.argv)>1 else b.profile
@@ -416,7 +460,10 @@ def main():
     w.process(w.queue.pop(0))
     continue
    if not select.select([ws.sock],[],[],.15)[0]:continue
-   raw=ws.recv()
+   try:raw=ws.recv()
+   except (ConnectionResetError,n.websocket.WebSocketConnectionClosedException):
+    if b.endpoint(profile):raise
+    break
    if not raw:break
    w.process(json.loads(raw))
  except Exception:

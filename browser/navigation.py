@@ -267,7 +267,7 @@ def navigate(b,action,values):
         previous=site_guard.marker(b.profile)
         result=call(method,**params)
         if result.get('isDownload'):
-            print('Download handed to Brave. Verify the save dialog.')
+            print('Download handed to Brave (Auto-save). Check download-status or Brave Ctrl+J for progress.' if site_guard.auto() else 'Download handed to Brave. Verify the Save As dialog and check download-status.')
             return
         if result.get('errorText')=='net::ERR_ABORTED':
             print(site_guard.outcome(b.profile) if site_guard.marker(b.profile)!=previous else 'Navigation interrupted. No new download confirmed.')

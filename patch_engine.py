@@ -672,12 +672,22 @@ def _resolve_web_shell_js(
                 before=260,
                 after=40,
             )
+            m_icons = _unique_near(
+                b',"auto-edit":',
+                rb'(?P<icons>' + IDENT + rb')=\{auto:' + IDENT + rb',"auto-edit":' + IDENT
+                + rb',default:' + IDENT + rb',plan:' + IDENT + rb',yolo:' + IDENT + rb'\}',
+                data,
+                'web-shell-js:alias_mode_icons',
+                before=60,
+                after=140,
+            )
             react_v = m_react.group('react').decode('ascii')
             dom_v = m_dom.group('dom').decode('ascii')
             root_v = m_root.group('root').decode('ascii')
             jsx_v = m_jsx.group('jsx').decode('ascii')
             md_v = m_md.group('md').decode('ascii')
             gfm_v = m_gfm.group('gfm').decode('ascii')
+            icons_v = m_icons.group('icons').decode('ascii')
 
             edits.append(
                 ResolvedEdit(
@@ -686,7 +696,7 @@ def _resolve_web_shell_js(
                     len(data),
                     0,
                     f'\n\nconst VEIL_REACT={react_v},VEIL_DOM={dom_v},VEIL_ROOT={root_v},'
-                    f'VEIL_JSX={jsx_v},VEIL_MD={md_v},VEIL_GFM={gfm_v};\n/*VEIL_CLIENT*/\n',
+                    f'VEIL_JSX={jsx_v},VEIL_MD={md_v},VEIL_GFM={gfm_v},VEIL_MODE_ICONS={icons_v};\n/*VEIL_CLIENT*/\n',
                 )
             )
         except _AnchorError as exc:

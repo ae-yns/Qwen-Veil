@@ -53,7 +53,7 @@
       "offset": 8889418,
       "count": 0,
       "feature": "core",
-      "text": "\n\nconst VEIL_REACT=u,VEIL_DOM=Jd,VEIL_ROOT=zJ,VEIL_JSX=i,VEIL_MD=BRn,VEIL_GFM=g8e;\n/*VEIL_CLIENT*/\n"
+      "text": "\n\nconst VEIL_REACT=u,VEIL_DOM=Jd,VEIL_ROOT=zJ,VEIL_JSX=i,VEIL_MD=BRn,VEIL_GFM=g8e,VEIL_MODE_ICONS=P5s;\n/*VEIL_CLIENT*/\n"
     }
   ]
 }

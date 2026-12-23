@@ -447,7 +447,15 @@ function showLocalTemporaryChat() {
 #qtc-window .qtc-tool-btn[data-open="true"]{background:var(--chat-editor-bg-tertiary,var(--accent));color:var(--chat-editor-text-primary,var(--foreground))}
 #qtc-window .qtc-tool-btn[data-danger="true"]{color:var(--destructive)}
 #qtc-window .qtc-tool-btn .qtc-trunc{min-width:0;overflow:hidden;text-overflow:ellipsis;max-width:340px}
-#qtc-window .qtc-mode-icon{display:inline-block;width:15px;height:15px;flex:0 0 auto;background:currentColor;-webkit-mask-position:center;-webkit-mask-size:contain;-webkit-mask-repeat:no-repeat;mask-position:center;mask-size:contain;mask-repeat:no-repeat}
+#qtc-window .qtc-mode-icon{display:block;width:16px;height:16px;flex:0 0 auto;background:currentColor;-webkit-mask-position:center;-webkit-mask-size:contain;-webkit-mask-repeat:no-repeat;mask-position:center;mask-size:contain;mask-repeat:no-repeat}
+#qtc-window .qtc-mode-btn{width:28px;padding:0;justify-content:center}
+#qtc-window .qtc-mode-btn .qtc-mode-icon{width:15px;height:15px}
+#qtc-window .qtc-plan-chip{background:color-mix(in srgb,var(--foreground) 10%,transparent);color:var(--foreground);padding:0 8px;gap:5px}
+#qtc-window .qtc-plan-chip[hidden]{display:none}
+#qtc-window .qtc-plan-chip:hover{background:color-mix(in srgb,var(--foreground) 16%,transparent);color:var(--foreground)}
+#qtc-window .qtc-plan-chip .qtc-plan-x{display:none;font-size:13px;line-height:1}
+#qtc-window .qtc-plan-chip:hover .qtc-plan-ic{display:none}
+#qtc-window .qtc-plan-chip:hover .qtc-plan-x{display:inline-flex}
 
 #qtc-window .qtc-send-wrap{display:inline-flex;align-items:center;gap:6px;flex-shrink:0}
 #qtc-window .qtc-send{flex-shrink:0;width:28px;height:28px;border-radius:8px;border:none;display:inline-flex;align-items:center;justify-content:center;padding:0;cursor:pointer;background:var(--agent-gray-800,#3b3f49);color:#fafafa;transition:background .15s,opacity .15s,transform .1s}
@@ -622,17 +630,11 @@ function showLocalTemporaryChat() {
   trash: () => svg('<path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13a1.5 1.5 0 0 0 1.5 1.4h7A1.5 1.5 0 0 0 17 20l1-13" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>', 14, 14),
  };
 
- // Use Qwen Code's exact built-in mode icons (with safe inline fallback)
- const MODE_MASK_URLS = {
-  default: typeof Mzn === 'string' ? Mzn : null,
-  'auto-edit': typeof Vft === 'string' ? Vft : null,
-  auto: typeof Nzn === 'string' ? Nzn : null,
-  plan: typeof Pzn === 'string' ? Pzn : null,
-  yolo: typeof Lzn === 'string' ? Lzn : null,
- };
+ // Use Qwen Code's exact built-in mode icons (exported dynamically via VEIL_MODE_ICONS)
+ const MODE_MASK_URLS = (typeof VEIL_MODE_ICONS === 'object' && VEIL_MODE_ICONS) ? VEIL_MODE_ICONS : {};
  const makeModeIcon = (mode) => {
   const url = MODE_MASK_URLS[mode];
-  if (url) {
+  if (typeof url === 'string' && url) {
    const sp = document.createElement('span');
    sp.className = 'qtc-mode-icon';
    sp.style.webkitMaskImage = `url("${url}")`;
@@ -642,13 +644,14 @@ function showLocalTemporaryChat() {
   return mode === 'auto-edit' ? ICONS.edit() : ICONS.terminal();
  };
 
- const APPROVAL_MODES = [
+ const EXEC_MODES = [
   { id: 'default', short: 'Ask Approval', label: 'Ask Approval (default)', desc: 'Ask before running commands, editing files, or accessing external resources', danger: false },
   { id: 'auto-edit', short: 'Auto Edit', label: 'Auto Edit (auto-edit)', desc: 'Automatically approve file edits and ask before command execution or other sensitive actions', danger: false },
   { id: 'auto', short: 'Classifier Approval', label: 'Classifier Approval (auto)', desc: 'Evaluate tool risk automatically, run safe actions, and confirm risky ones', danger: false },
-  { id: 'plan', short: 'Plan', label: 'Plan (plan)', desc: 'Analyze only, do not modify files or execute commands', danger: false },
   { id: 'yolo', short: 'Full Access', label: 'Full Access (yolo)', desc: 'Automatically approve all tool calls in trusted contexts', danger: true },
  ];
+ const PLAN_MODE_META = { id: 'plan', short: 'Plan', label: 'Plan (plan)', desc: 'Analyze only, do not modify files or execute commands', danger: false };
+ const APPROVAL_MODES = [...EXEC_MODES, PLAN_MODE_META];
  const EFFORT_MODES = [
   { id: 'low', label: 'Low' },
   { id: 'high', label: 'High' },
@@ -659,6 +662,7 @@ function showLocalTemporaryChat() {
   sessionId: (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : ('qtc-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10)),
   personalized: false,
   approval: 'default',
+  execApproval: 'default',
   model: '',
   effort: 'xhigh',
   lastOnEffort: 'xhigh',
@@ -851,17 +855,39 @@ function showLocalTemporaryChat() {
 
  const addBtn = el('button', tbLeft, 'qtc-tool-btn');
  addBtn.type = 'button';
- addBtn.title = 'Attach pictures or files';
- addBtn.setAttribute('aria-label', 'Attach pictures or files');
+ addBtn.title = 'Attach files or toggle Plan mode';
+ addBtn.setAttribute('aria-label', 'Attach files or toggle Plan mode');
  addBtn.append(ICONS.plus());
- addBtn.onclick = () => fileInput.click();
+ addBtn.onclick = () => openPopover(addBtn, (pop) => {
+  const attItem = el('button', pop, 'qtc-pop-item');
+  attItem.type = 'button';
+  const aic = el('span', attItem, 'qtc-pop-icon');
+  aic.append(ICONS.file());
+  const abody = el('span', attItem, 'qtc-pop-body');
+  el('span', abody, 'qtc-pop-label', 'Attach files or images');
+  el('span', abody, 'qtc-pop-desc', 'Upload pictures, PDFs, Office docs, or code files');
+  el('span', attItem, 'qtc-pop-check');
+  attItem.onclick = () => { closePopover(); fileInput.click(); };
 
- // Approval Mode Trigger (NEVER disabled during a run!)
- const modeBtn = el('button', tbLeft, 'qtc-tool-btn');
- modeBtn.type = 'button';
- modeBtn.title = 'Approval Mode (Shift+Tab to cycle · changeable while running)';
+  el('div', pop, 'qtc-pop-sep');
+  const planOn = state.approval === 'plan';
+  const pItem = el('button', pop, 'qtc-pop-item');
+  pItem.type = 'button';
+  if (planOn) pItem.setAttribute('data-active', 'true');
+  const pic = el('span', pItem, 'qtc-pop-icon');
+  pic.append(makeModeIcon('plan'));
+  const pbody = el('span', pItem, 'qtc-pop-body');
+  el('span', pbody, 'qtc-pop-label', 'Plan mode');
+  el('span', pbody, 'qtc-pop-desc', PLAN_MODE_META.desc);
+  const pchk = el('span', pItem, 'qtc-pop-check');
+  if (planOn) pchk.append(ICONS.check());
+  pItem.onclick = () => {
+   closePopover();
+   void setApprovalMode(planOn ? (state.execApproval || 'default') : 'plan');
+  };
+ });
 
- // Brave Browser Permission Trigger (right next to Ask Approval, matching Normal Chat!)
+ // Brave Browser Permission, Auto-save, and Strict toggles (matching Normal Chat toolbar order!)
  const bravePermBtn = el('button', tbLeft, 'qtc-tool-btn');
  const autoBtn=el('button',tbLeft,'qtc-tool-btn');
  if(!VEIL_BROWSER_ENABLED){autoBtn.remove();bravePermBtn.remove();}
@@ -880,6 +906,18 @@ function showLocalTemporaryChat() {
  bravePermBtn.type = 'button';
  bravePermBtn.setAttribute('data-qwen-browser-perm-btn', 'true');
  bravePermBtn.title = 'Brave Browser Permission (browser settings always locked)';
+
+ // Approval Mode Trigger (exact Normal Chat compact icon button, NEVER disabled during a run!)
+ const modeBtn = el('button', tbLeft, 'qtc-tool-btn qtc-mode-btn');
+ modeBtn.type = 'button';
+ modeBtn.title = 'Approval Mode (Shift+Tab to cycle · changeable while running)';
+
+ // Active Plan Chip right next to Approval Mode icon (exact Normal Chat planChip!)
+ const planChipBtn = el('button', tbLeft, 'qtc-tool-btn qtc-plan-chip');
+ planChipBtn.type = 'button';
+ planChipBtn.hidden = true;
+ planChipBtn.title = 'Planning mode active. Click to exit planning.';
+ planChipBtn.onclick = () => void setApprovalMode(state.execApproval || 'default');
 
  // Combined Model & Reasoning Trigger (matches Screenshot 1!)
  const modelBtn = el('button', tbLeft, 'qtc-tool-btn qtc-model-btn');
@@ -932,12 +970,25 @@ function showLocalTemporaryChat() {
 
  const metaNote = el('span', ctxRight, 'qtc-meta-note', 'No history or memory writes');
 
- // Render dynamic button labels
+ // Render dynamic button labels (exact Normal Chat icon button + Plan chip)
  const renderModeBtn = () => {
-  const m = APPROVAL_MODES.find((x) => x.id === state.approval) || APPROVAL_MODES[0];
-  modeBtn.replaceChildren(makeModeIcon(m.id), el('span', null, '', m.short), ICONS.chevronDown());
-  if (m.danger) modeBtn.setAttribute('data-danger', 'true');
+  const isPlan = state.approval === 'plan';
+  const execId = isPlan ? (state.execApproval || 'default') : state.approval;
+  const em = EXEC_MODES.find((x) => x.id === execId) || EXEC_MODES[0];
+  modeBtn.replaceChildren(makeModeIcon(em.id));
+  modeBtn.title = `Approval Mode: ${em.label} (Shift+Tab to cycle)`;
+  modeBtn.setAttribute('aria-label', `Approval Mode: ${em.short}`);
+  if (em.danger) modeBtn.setAttribute('data-danger', 'true');
   else modeBtn.removeAttribute('data-danger');
+
+  planChipBtn.hidden = !isPlan;
+  if (isPlan) {
+   const icWrap = el('span', null, 'qtc-plan-ic');
+   icWrap.append(makeModeIcon('plan'));
+   const xWrap = el('span', null, 'qtc-plan-x', '×');
+   planChipBtn.replaceChildren(icWrap, xWrap, el('span', null, '', 'Plan'));
+   planChipBtn.title = `Planning; execute with ${em.short} after exiting. Click to exit planning.`;
+  }
  };
 
  const renderStrictBtn = () => {
@@ -1066,6 +1117,7 @@ function showLocalTemporaryChat() {
   if (!APPROVAL_MODES.some((x) => x.id === newMode)) return;
   const prev = state.approval;
   state.approval = newMode;
+  if (newMode !== 'plan') state.execApproval = newMode;
   renderModeBtn();
   if (prev === newMode) return;
   const m = APPROVAL_MODES.find((x) => x.id === newMode);
@@ -1192,12 +1244,13 @@ function showLocalTemporaryChat() {
   });
  });
 
- // Approval Mode Popover (exact Qwen Code design)
+ // Approval Mode Popover (exact Normal Chat 4 execution modes + icons)
  modeBtn.onclick = () => openPopover(modeBtn, (pop) => {
-  for (const m of APPROVAL_MODES) {
+  const activeExec = state.approval === 'plan' ? (state.execApproval || 'default') : state.approval;
+  for (const m of EXEC_MODES) {
    const item = el('button', pop, 'qtc-pop-item');
    item.type = 'button';
-   if (state.approval === m.id) item.setAttribute('data-active', 'true');
+   if (activeExec === m.id) item.setAttribute('data-active', 'true');
    if (m.danger) item.setAttribute('data-danger', 'true');
    const ic = el('span', item, 'qtc-pop-icon');
    ic.append(makeModeIcon(m.id));
@@ -1205,8 +1258,17 @@ function showLocalTemporaryChat() {
    el('span', body, 'qtc-pop-label', m.label);
    el('span', body, 'qtc-pop-desc', m.desc);
    const chk = el('span', item, 'qtc-pop-check');
-   if (state.approval === m.id) chk.append(ICONS.check());
-   item.onclick = () => { closePopover(); void setApprovalMode(m.id); };
+   if (activeExec === m.id) chk.append(ICONS.check());
+   item.onclick = () => {
+    closePopover();
+    if (state.approval === 'plan') {
+     state.execApproval = m.id;
+     renderModeBtn();
+     showToast(`Plan execution mode → ${m.short}`);
+    } else {
+     void setApprovalMode(m.id);
+    }
+   };
   }
  });
 
@@ -1956,8 +2018,9 @@ ${existing}` : existing) : (item.text || '');
   if (ev.key === 'Tab' && ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
    ev.preventDefault();
    disarmKeys();
-   const idx = APPROVAL_MODES.findIndex((x) => x.id === state.approval);
-   const next = APPROVAL_MODES[(idx + 1) % APPROVAL_MODES.length];
+   const curId = state.approval === 'plan' ? (state.execApproval || 'default') : state.approval;
+   const idx = EXEC_MODES.findIndex((x) => x.id === curId);
+   const next = EXEC_MODES[(idx + 1) % EXEC_MODES.length];
    void setApprovalMode(next.id);
    showToast(`Approval mode → ${next.short}`);
    return;
@@ -2210,6 +2273,7 @@ ${existing}` : existing) : (item.text || '');
      }
      if (ev.modeChanged?.mode) {
       state.approval = ev.modeChanged.mode;
+      if (ev.modeChanged.mode !== 'plan') state.execApproval = ev.modeChanged.mode;
       renderModeBtn();
       return;
      }
@@ -2469,7 +2533,10 @@ ${existing}` : existing) : (item.text || '');
     state.effort = info.defaultEffort;
     if (info.defaultEffort !== 'off') state.lastOnEffort = info.defaultEffort;
    }
-   if (info.defaultApproval && APPROVAL_MODES.some((m) => m.id === info.defaultApproval)) state.approval = info.defaultApproval;
+   if (info.defaultApproval && APPROVAL_MODES.some((m) => m.id === info.defaultApproval)) {
+    state.approval = info.defaultApproval;
+    if (info.defaultApproval !== 'plan') state.execApproval = info.defaultApproval;
+   }
    renderModeBtn();
    renderModelBtn();
    renderWsBtn();

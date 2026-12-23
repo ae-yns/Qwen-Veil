@@ -1,111 +1,123 @@
-import sys,os,threading,subprocess,json,time,select,http.server,tempfile
+"""Exercise the guarded download state machine with simulated CDP and real local files."""
+import json
+import os
+import sys
+import tempfile
+import winreg
 from pathlib import Path
-base=Path(__file__).resolve().parents[1]/'browser'
-sys.path.extend([str(base),str(base/'lib')])
-import site_guard as g,navigation as n,session_memory as sm
-import websocket
-class Server(http.server.BaseHTTPRequestHandler):
- def log_message(self,*a):pass
- def do_GET(self):
-  self.send_response(200)
-  self.send_header('Content-Type','application/octet-stream')
-  self.send_header('Content-Disposition','attachment; filename="fixture.bin"')
-  self.send_header('Content-Length',str(len(payload)))
-  self.end_headers();self.wfile.write(payload)
-payload=bytes(range(256))*2500
+from unittest.mock import patch
 
-folder=Path(tempfile.mkdtemp(dir=Path.cwd()))
-profile=folder/'brave';profile.mkdir()
-(profile/'DevToolsActivePort').write_text(folder.name)
-g.AUTO=folder/'AUTO_SAVE'
-n.FULL_FLAG=folder/'FULL_ACCESS'
-n.FULL_FLAG.write_text('downloads')
-p=n.Policy(profile)
-p.dest=sm._region(p.key,'destination')
-p.dest[:32]=sm._digest(p.key,'destination')
-payload=bytes(range(256))*2500
-calls=[]
-def ask(*args):
- calls.append(True)
- if not consent:raise PermissionError()
-n.approve=ask
-g.choose=lambda name:folder/name
-class WS:
- def send(self,d):self.sent=json.loads(d)
- def gettimeout(self):return 10
- def settimeout(self,t):pass
- def recv(self):
-  if self.sent['method']=='Fetch.takeResponseBodyAsStream':r={'stream':'a'}
-  else:
-   if interrupt:g.AUTO.unlink(missing_ok=True)
-   r=dict(data=g.base64.b64encode(payload).decode(),base64Encoded=True,eof=True)
-  return json.dumps(dict(id=self.sent['id'],result=r))
-ws=WS()
-w=g.Watch(ws,p,lambda:None,lambda:None)
-w.begin()
-w.frames['tab']='frame'
-interrupt=False
-def run():
- w.sync()
- w.process(dict(method='Fetch.requestPaused',sessionId='tab',params=dict(requestId='test',request=dict(url='https://example.org/file',method='GET'),responseStatusCode=200,responseHeaders=[dict(name='Content-Disposition',value='attachment; filename="fixture.bin"')])))
-consent=False
-run()
-assert len(calls)==1 and not (folder/'fixture.bin').exists()
-consent=True
-run()
-assert len(calls)==2 and (folder/'fixture.bin').read_bytes()==payload
-consent=False
-run()
-assert len(calls)==3
-g.AUTO.write_bytes(b'on\n')
-print('Default',g.destination(profile))
-g.destination(profile,str(folder))
-run()
-assert (folder/'fixture (1).bin').read_bytes()==payload and len(calls)==3
-assert b'ZoneId=3' in Path(str(folder/'fixture (1).bin')+':Zone.Identifier').read_bytes()
-interrupt=True
-run()
-assert not (folder/'fixture (2).bin').exists() and not list(folder.glob('*.part'))
-run()
-assert len(calls)==4
-n.FULL_FLAG.write_text('enabled')
-run()
-assert w.behavior=='default' and ws.sent['method']=='Fetch.continueResponse'
-print('PASS simulated browser, real writes: deny, approve, deny, auto, duplicate, zone, midstream off, native')
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'browser'))
+import navigation as nav
+import site_guard as guard
+import session_memory as memory
 
-g.AUTO.write_bytes(b'on\n')
-interrupt=False
-g.destination(profile,str(folder))
-p.outcome=sm._region(p.key,'outcome')
-p.outcome[:32]=sm._digest(p.key,'outcome')
-def resp(status,headers):
- return dict(requestId='partial',request=dict(url='https://example.org/something',method='GET'),responseStatusCode=status,responseHeaders=[dict(name='Content-Disposition',value='attachment; filename="range.bin"')]+headers)
-def checkrange(spec):
- w.process(dict(method='Fetch.requestPaused',sessionId='tab',params=resp(206,[dict(name='Content-Range',value=spec)])))
-checkrange('bytes 100-199/200')
-assert not (folder/'range.bin').exists() and 'incomplete' in g.outcome(profile)
-checkrange('bytes 0-639999/640000')
-assert (folder/'range.bin').read_bytes()==payload
-w.process(dict(method='Fetch.requestPaused',sessionId='tab',params=dict(requestId='req',request=dict(url='https://example.org/abc',method='GET',headers={'Range':'bytes=0-5','Accept':'*/*'}))))
-assert ws.sent['params']['headers']==[dict(name='Accept',value='*/*')]
-w.process(dict(method='Runtime.executionContextCreated',sessionId='tab',params=dict(context=dict(id=12,origin='https://example.org',auxData=dict(isDefault=True,frameId='frame')))))
-def rpc(method,sid,**kw):
- if method=='Page.getFrameTree':return dict(frameTree=dict(frame=dict(id='frame',url='https://example.org/')))
- if method=='Runtime.evaluate':return dict(result=dict(value=dict(data='YWJj',base64Encoded=True,eof=True)))
- raise RuntimeError()
-w.rpc=rpc
-def generated():
- w.process(dict(method='Runtime.bindingCalled',sessionId='tab',params=dict(name='__qwenGenerated',executionContextId=12,payload=json.dumps(dict(id=5,size=3,name='generated.txt')))))
-generated()
-assert (folder/'generated.txt').read_bytes()==b'abc',g.outcome(profile)
-g.AUTO.unlink();n.FULL_FLAG.write_text('downloads')
-consent=False
-generated()
-assert 'denied' in g.outcome(profile) and len(calls)==5
-consent=True
-g.choose=lambda name:folder/'approved.txt'
-generated()
-assert (folder/'approved.txt').read_bytes()==b'abc'
-print('PASS range handling, failure status, generated files auto, deny and approve')
-import shutil
-shutil.rmtree(folder)
+
+class Socket:
+    def send(self, data):
+        self.sent = json.loads(data)
+
+    def recv(self):
+        return json.dumps(dict(id=self.sent['id'], result={}))
+
+    def gettimeout(self):
+        return 10
+
+    def settimeout(self, timeout):
+        pass
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    profile = root / 'brave'
+    profile.mkdir()
+    (profile / 'DevToolsActivePort').write_text(root.name)
+    guard.AUTO = root / 'AUTO_SAVE'
+    nav.FULL_FLAG = root / 'FULL_ACCESS'
+    nav.FULL_FLAG.write_text('downloads')
+    policy = nav.Policy(profile)
+    policy.dest = memory._region(policy.key, 'destination')
+    policy.dest[:32] = memory._digest(policy.key, 'destination')
+    policy.outcome = memory._region(policy.key, 'outcome')
+    policy.outcome[:32] = memory._digest(policy.key, 'outcome')
+    ws = Socket()
+    watch = guard.Watch(ws, policy, lambda: None, lambda: None)
+    watch.begin()
+    watch.frames['tab'] = 'frame'
+    url = 'https://example.org/file'
+    response = dict(
+        requestId='request', frameId='frame', request=dict(url=url, method='GET'),
+        responseStatusCode=200,
+        responseHeaders=[dict(name='Content-Disposition', value='attachment; filename="fixture.bin"')],
+    )
+
+    def event(method, **params):
+        watch.process(dict(method=method, sessionId='tab', params=params))
+
+    with patch.object(nav, 'approve') as approve:
+        event('Fetch.requestPaused', **{**response, 'frameId': 'subframe',
+              'responseHeaders': [dict(name='Content-Type', value='application/octet-stream')]})
+        approve.assert_not_called()
+        assert ws.sent['method'] == 'Fetch.continueResponse'
+
+        event('Fetch.requestPaused', requestId='webui', frameId='frame',
+              request=dict(method='GET', url='brave://downloads/'))
+        assert ws.sent['method'] == 'Fetch.continueRequest'
+
+        approve.side_effect = PermissionError()
+        event('Fetch.requestPaused', **response)
+        assert ws.sent['method'] == 'Fetch.failRequest' and watch.behavior == ('deny', None)
+
+        approve.side_effect = None
+        event('Fetch.requestPaused', **response)
+        assert ws.sent['method'] == 'Fetch.continueResponse' and watch.behavior == ('default', None)
+        event('Browser.downloadWillBegin', frameId='other', url=url, guid='wrong-frame')
+        assert ws.sent['method'] == 'Browser.cancelDownload'
+        event('Browser.downloadWillBegin', frameId='frame', url=url + '-other', guid='wrong-file')
+        assert ws.sent['method'] == 'Browser.cancelDownload'
+        event('Browser.downloadWillBegin', frameId='frame', url=url, guid='ok', suggestedFilename='fixture.bin')
+        watch.sync()
+        assert watch.behavior == ('default', None)
+        event('Browser.downloadProgress', guid='ok', state='inProgress', receivedBytes=60, totalBytes=100)
+        assert 'fixture.bin: 60 / 100 bytes (40 bytes left)' in guard.outcome(profile)
+        event('Browser.downloadProgress', guid='ok', state='completed', receivedBytes=100, totalBytes=100)
+        assert 'Download saved: fixture.bin' in guard.outcome(profile)
+        assert not watch.approved_pending and not watch.downloads
+        watch.sync()
+        assert watch.behavior == ('deny', None)
+
+        guard.AUTO.write_bytes(b'on\n')
+        windows_home = root / 'windows-home'
+        downloads = windows_home / 'Downloads'
+        downloads.mkdir(parents=True)
+        with patch.dict(os.environ, {'USERPROFILE': str(profile), 'HOME': str(profile),
+                                     'VEIL_WINDOWS_HOME': str(windows_home), 'QWEN_REAL_USERPROFILE': str(profile)}), \
+             patch.object(winreg, 'OpenKey'), \
+             patch.object(winreg, 'QueryValueEx', return_value=(r'%USERPROFILE%\Downloads', winreg.REG_EXPAND_SZ)):
+            assert Path(guard.default_folder()) == downloads
+            assert guard.folder('~/Downloads') == downloads.resolve()
+        chosen = guard.destination(profile, str(root))
+        watch.sync()
+        event('Fetch.requestPaused', **response)
+        assert watch.behavior == ('allow', str(chosen)), (watch.behavior, chosen)
+        assert ws.sent['method'] == 'Fetch.continueResponse' and approve.call_count == 2
+        guard.AUTO.unlink()
+
+        watch.contexts[('tab', 12)] = ('frame', 'https://example.org')
+        def rpc(method, sid, **params):
+            if method == 'Page.getFrameTree':
+                return dict(frameTree=dict(frame=dict(id='frame', url='https://example.org/')))
+            assert method == 'Runtime.evaluate'
+            return dict(result=dict(value=dict(data='YWJj', base64Encoded=True, eof=True)))
+
+        target = root / 'generated.txt'
+        with patch.object(watch, 'rpc', side_effect=rpc), patch.object(guard, 'choose', return_value=target):
+            event('Runtime.bindingCalled', name='__qwenGenerated', executionContextId=12,
+                  payload=json.dumps(dict(id=5, size=3, name=target.name)))
+        assert target.read_bytes() == b'abc'
+        assert b'ZoneId=3' in Path(str(target) + ':Zone.Identifier').read_bytes()
+
+    policy.outcome.close()
+    policy.dest.close()
+
+print('PASS download approvals, matching, status, Auto-save routing, and generated file save')
