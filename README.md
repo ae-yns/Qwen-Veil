@@ -111,7 +111,7 @@ Veil runs without admin rights and sets `QWEN_DESKTOP_DISABLE_UPDATES=1`, `QWEN_
 
 When `strict` is installed (included by default in all presets, with or without Brave / `agent-browser`), Veil runs `chat/strict_proxy.py` on `127.0.0.1:18083` (forwarding to your configured engine in `engine.json`) with **`Strict: ON` by default**:
 - Dynamically converts incoming OpenAI `tools` (including any custom skills or MCP tools you add) into constrained `anyOf` JSON schemas with dual-rendered parameter descriptions.
-- Splits `skill` into mutually exclusive modes (`query_skills`, `load_skill`, gated `run_skill_args`), batches up to 4 independent file reads/writes, caps `skill` and shell calls at 1 per turn, retries without `chat_template_kwargs` if an engine returns HTTP `400`, and streams plain chat unconstrained on `{"calls": []}`.
+- Splits `skill` into mutually exclusive modes (`query_skills`, `load_skill`, gated `run_skill_args`), batches up to 4 independent file reads/writes, caps `skill` and shell calls at 1 per turn, retries without `chat_template_kwargs` if an engine returns HTTP `400`, preserves live model thinking, streams concise post-tool progress updates (`status`), guards post-thinking replies against reasoning echoes, and streams plain chat unconstrained on `{"calls": []}`.
 - Click **Strict: ON / OFF** in the chat bar or press **`S`** in the console anytime, even mid-run (takes effect on the next model call for both Normal Chat and Temporary Chat). State is saved in `Profile\Qwen4-Local\STRICT_TOOLS`.
 - When **OFF**, requests pass straight through to your configured engine untouched.
 

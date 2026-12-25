@@ -2127,14 +2127,14 @@ ${existing}` : existing) : (item.text || '');
    if (curThink.timer) { clearInterval(curThink.timer); curThink.timer = null; }
    const secs = (performance.now() - curThink.start) / 1000;
    curThink.label.classList.remove('qtc-think-active');
-   curThink.label.textContent = secs < 1 ? 'Thought briefly' : `Thought for ${Math.max(1, Math.round(secs))}s`;
+   curThink.label.textContent = secs < 1 ? 'Thought briefly' : `Thought for ${fmtDuration(Math.max(1, Math.round(secs)))}`;
    curThink.wrap.setAttribute('data-open', 'false');
    curThink.body.hidden = true;
   };
 
   const ensureThinking = () => {
    if (curThink && !curThink.closed) return curThink;
-   curAnswer = null;
+   if (curAnswer) { curAnswer.flush(); curAnswer = null; }
    const wrap = el('div', turnEl, 'qtc-think');
    wrap.setAttribute('data-open', 'true');
    const hdr = el('button', wrap, 'qtc-think-hdr');
@@ -2153,7 +2153,7 @@ ${existing}` : existing) : (item.text || '');
    const timer = setInterval(() => {
     if (!d.isConnected) { clearInterval(timer); return; }
     const s = Math.max(1, Math.floor((performance.now() - start) / 1000));
-    label.textContent = `Thinking ${s}s…`;
+    label.textContent = `Thinking ${fmtDuration(s)}…`;
    }, 1000);
    curThink = { wrap, hdr, label, body, start, timer, closed: false };
    return curThink;
@@ -2163,7 +2163,7 @@ ${existing}` : existing) : (item.text || '');
    let tc = toolCards.get(id);
    if (tc) return tc;
    closeActiveThinking();
-   curAnswer = null;
+   if (curAnswer) { curAnswer.flush(); curAnswer = null; }
    const card = el('div', turnEl, 'qtc-tool');
    const hdr = el('button', card, 'qtc-tool-hdr');
    hdr.type = 'button';
@@ -2369,7 +2369,10 @@ ${existing}` : existing) : (item.text || '');
      }
      if (ev.text) {
       closeActiveThinking();
-      if (!curAnswer) curAnswer = createMarkdownBlock(turnEl);
+      if (!curAnswer) {
+       curAnswer = createMarkdownBlock(turnEl);
+       if (fullAnswerText && !fullAnswerText.endsWith('\n')) fullAnswerText += '\n\n';
+      }
       curAnswer.append(ev.text);
       fullAnswerText += ev.text;
       saveTurn.answer=fullAnswerText;

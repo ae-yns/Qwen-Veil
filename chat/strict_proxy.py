@@ -425,6 +425,52 @@ STRICT_ADDENDUM = (
     '- Do NOT re-invoke a skill that is already loaded earlier in this conversation.'
 )
 EXPLICIT_SKILL_ARGS_RE = re.compile(r'(?:^|\s)/[a-z][a-z0-9_-]{2,}|\bargs?\b|\barguments?\b|\bpassing\b|--[a-z]', re.I)
+POST_TOOL_STATUS_RULE = (
+    '\n- Optional "status" (mode="tools" only): 1 brief plain sentence on key findings before next tool; omit on routine lookups.'
+)
+EARLY_STATUS_RE = re.compile(
+    r'^\s*\{\s*"mode"\s*:\s*"tools"\s*,\s*"status"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"calls"\s*:\s*\[\s*\{\s*"tool"\s*:\s*"((?:[^"\\]|\\.)*)"',
+    re.S,
+)
+
+
+def _sanitize_status_note(raw: Any, messages: list[dict[str, Any]]) -> str:
+    """Sanitize and clip an optional `mode="tools"` progress status line."""
+    if not isinstance(raw, str):
+        return ''
+    s = re.sub(r'<think>.*?</think>', ' ', raw, flags=re.S | re.I)
+    s = re.sub(r'<tool_call>.*?</tool_call>', ' ', s, flags=re.S | re.I)
+    s = re.sub(r'</?(?:think|tool_call|function|parameter)[^>]*>', ' ', s, flags=re.S | re.I)
+    s = ' '.join(s.split()).strip()
+    if not s:
+        return ''
+    if len(s) > 240:
+        cut = s[:240]
+        matches = list(re.finditer(r'[.!?](?=\s|$)', cut))
+        if matches and matches[-1].end() >= 48:
+            s = cut[:matches[-1].end()].strip()
+        else:
+            sp = cut.rfind(' ')
+            if sp >= 48:
+                s = cut[:sp]
+            else:
+                s = cut
+            s = s.rstrip(' ,;:-') + '…'
+    norm = s.lower()
+    for m in reversed(messages):
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get('role') or '').lower()
+        if role == 'user':
+            break
+        if role == 'assistant':
+            prev = m.get('content')
+            if isinstance(prev, str):
+                prev_norm = ' '.join(prev.split()).strip().lower()
+                if prev_norm and prev_norm == norm:
+                    return ''
+            break
+    return s
 
 
 def _strip_unsupported_schema_keys(node: Any) -> Any:
@@ -540,6 +586,20 @@ def _merge_system_addendum(messages: list[dict[str, Any]], addendum: str) -> lis
     return [{'role': 'system', 'content': addendum}] + out
 
 
+def _append_system_addendum(messages: list[dict[str, Any]], addendum: str) -> list[dict[str, Any]]:
+    out = [dict(m) for m in messages]
+    for i, m in enumerate(out):
+        if m.get('role') == 'system':
+            c = m.get('content', '')
+            if isinstance(c, str):
+                out[i] = {**m, 'content': c + '\n\n' + addendum}
+                return out
+            if isinstance(c, list):
+                out[i] = {**m, 'content': list(c) + [{'type': 'text', 'text': '\n\n' + addendum}]}
+                return out
+    return [{'role': 'system', 'content': addendum}] + out
+
+
 def _extract_thinking_controls(payload: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
     """Inspect incoming OpenAI request for thinking/effort settings.
 
@@ -593,8 +653,9 @@ def _extract_thinking_controls(payload: dict[str, Any]) -> tuple[bool, dict[str,
 def _strip_thinking_controls_for_nothink(payload: dict[str, Any]) -> dict[str, Any]:
     """Return a payload copy configured for non-thinking without conflicting effort keys."""
     out = dict(payload)
-    for key in ('reasoning_effort', 'reasoning', 'reasoning_budget', 'thinking_budget', 'thinking', 'enable_thinking'):
+    for key in ('reasoning_effort', 'reasoning', 'reasoning_budget', 'thinking_budget', 'thinking'):
         out.pop(key, None)
+    out['enable_thinking'] = False
     tkw = dict(out.get('chat_template_kwargs')) if isinstance(out.get('chat_template_kwargs'), dict) else {}
     tkw.pop('reasoning_effort', None)
     tkw.pop('thinking', None)
@@ -620,27 +681,35 @@ def _make_post_thinking_reply_payload(
     completed_reasoning: str,
     *,
     keep_tools: bool = False,
+    include_reasoning: bool = True,
+    already_emitted_status: str = '',
 ) -> dict[str, Any]:
     """Build an unconstrained reply payload after `anyOf` already streamed thinking."""
     reply_payload = _strip_thinking_controls_for_nothink(payload)
     if not keep_tools:
         reply_payload.pop('tools', None)
         reply_payload.pop('tool_choice', None)
-    clipped = completed_reasoning.strip()
+    clipped = completed_reasoning.strip() if include_reasoning else ''
     if len(clipped) > 16000:
         clipped = clipped[:6000] + '\n...\n' + clipped[-9500:]
-    note = (
-        'Respond directly in plain text to the user. Never output <tool_call> tags or XML tool markup.'
-        if not keep_tools
-        else 'Continue directly based on your completed reasoning below.'
-    )
+    parts: list[str] = []
     if clipped:
-        note += (
-            '\n\nYour reasoning for this turn is already complete and shown to the user. '
-            'Use its conclusions directly without repeating your internal thinking:\n'
-            '<completed_reasoning>\n' + clipped + '\n</completed_reasoning>'
+        parts.append(
+            '<internal_notes>\n' + clipped + '\n</internal_notes>\n'
+            "IMPORTANT: The <internal_notes> above are your private scratchpad (already displayed in the UI's Thinking section). "
+            'Do NOT copy, repeat, quote, or echo your scratchpad monologue (such as "The user wants..." or step-by-step self-talk).'
         )
-    reply_payload['messages'] = _merge_system_addendum(messages, note)
+    if already_emitted_status:
+        parts.append(
+            f'You already showed this brief status line to the user: {json.dumps(already_emitted_status, ensure_ascii=False)}. '
+            'Continue directly from there without repeating it.'
+        )
+    parts.append(
+        'Write ONLY the final user-facing response in plain text/Markdown now. Never output <tool_call> or <think> tags.'
+        if not keep_tools
+        else 'Continue directly based on your conclusions without repeating your internal notes.'
+    )
+    reply_payload['messages'] = _append_system_addendum(messages, '\n\n'.join(parts))
     return reply_payload
 
 
@@ -648,6 +717,8 @@ def build_anyof_schema(
     tools: list[dict[str, Any]],
     messages: list[dict[str, Any]],
     tool_choice: Any = None,
+    *,
+    allow_status: bool = False,
 ) -> tuple[dict[str, Any], set[str], bool]:
     """Build dynamic `{"mode": "chat"} | {"mode": "tools", "calls": [...]}` schema.
 
@@ -750,9 +821,13 @@ def build_anyof_schema(
         'maxItems': MAX_PARALLEL_CALLS,
         'items': {'anyOf': branches} if len(branches) > 1 else branches[0],
     }
+    tools_props: dict[str, Any] = {'mode': {'const': 'tools'}}
+    if allow_status and not require_call:
+        tools_props['status'] = {'type': 'string'}
+    tools_props['calls'] = arr_schema
     tools_branch = {
         'type': 'object',
-        'properties': {'mode': {'const': 'tools'}, 'calls': arr_schema},
+        'properties': tools_props,
         'required': ['mode', 'calls'],
         'additionalProperties': False,
     }
@@ -894,10 +969,11 @@ def make_tool_calls_completion(
     tool_calls: list[dict[str, Any]],
     usage: dict[str, Any] | None = None,
     reasoning_content: str = '',
+    content: str | None = None,
 ) -> dict[str, Any]:
     msg: dict[str, Any] = {
         'role': 'assistant',
-        'content': None,
+        'content': content if content else None,
         'tool_calls': tool_calls,
     }
     if reasoning_content:
@@ -945,6 +1021,7 @@ def format_sse_tool_calls(
     usage: dict[str, Any] | None = None,
     reasoning_content: str = '',
     *,
+    content: str = '',
     cid: str | None = None,
     created: int | None = None,
     include_role: bool = True,
@@ -963,6 +1040,18 @@ def format_sse_tool_calls(
             'created': created,
             'model': model,
             'choices': [{'index': 0, 'delta': r_delta, 'finish_reason': None}],
+        })
+    if content:
+        c_delta: dict[str, Any] = {'content': content}
+        if include_role:
+            c_delta['role'] = 'assistant'
+            include_role = False
+        chunks.append({
+            'id': cid,
+            'object': 'chat.completion.chunk',
+            'created': created,
+            'model': model,
+            'choices': [{'index': 0, 'delta': c_delta, 'finish_reason': None}],
         })
     # Indexed tool_call deltas (OpenAI streaming spec)
     indexed = [
@@ -1048,6 +1137,7 @@ class StrictProxyState:
             'blocked_browser': 0,
             'recovered_xml_calls': 0,
             'deduped_xml_leaks': 0,
+            'echo_retries': 0,
         }
 
     def is_enabled(self) -> bool:
@@ -1106,30 +1196,44 @@ def make_handler(state: StrictProxyState):
             headers_already_sent: bool = False,
             sse_cid: str | None = None,
             prepend_reasoning: str = '',
+            suppress_thinking: bool = False,
+            suppress_echo_of: str = '',
+            echo_retry_body: bytes | None = None,
+            prefix_before_content: str = '',
         ) -> None:
             url = state.upstream + path
             req = urllib.request.Request(url, data=body, headers=headers, method=method)
             try:
                 resp = state.opener.open(req, timeout=300)
             except urllib.error.HTTPError as e:
-                if e.code in (400, 422) and body and b'"chat_template_kwargs"' in body:
+                if e.code in (400, 422) and body and (b'"chat_template_kwargs"' in body or b'"enable_thinking"' in body):
                     try:
                         retry_obj = json.loads(body.decode('utf8'))
-                        if isinstance(retry_obj, dict) and 'chat_template_kwargs' in retry_obj:
-                            retry_obj.pop('chat_template_kwargs', None)
-                            retry_body = json.dumps(retry_obj, ensure_ascii=False).encode('utf8')
-                            return self._forward_raw(
-                                method,
-                                path,
-                                retry_body,
-                                headers,
-                                is_stream,
-                                recover_tools=recover_tools,
-                                has_skill_split=has_skill_split,
-                                headers_already_sent=headers_already_sent,
-                                sse_cid=sse_cid,
-                                prepend_reasoning=prepend_reasoning,
-                            )
+                        if isinstance(retry_obj, dict):
+                            if 'chat_template_kwargs' in retry_obj:
+                                retry_obj.pop('chat_template_kwargs', None)
+                            elif 'enable_thinking' in retry_obj:
+                                retry_obj.pop('enable_thinking', None)
+                            else:
+                                retry_obj = None
+                            if retry_obj is not None:
+                                retry_body = json.dumps(retry_obj, ensure_ascii=False).encode('utf8')
+                                return self._forward_raw(
+                                    method,
+                                    path,
+                                    retry_body,
+                                    headers,
+                                    is_stream,
+                                    recover_tools=recover_tools,
+                                    has_skill_split=has_skill_split,
+                                    headers_already_sent=headers_already_sent,
+                                    sse_cid=sse_cid,
+                                    prepend_reasoning=prepend_reasoning,
+                                    suppress_thinking=suppress_thinking,
+                                    suppress_echo_of=suppress_echo_of,
+                                    echo_retry_body=echo_retry_body,
+                                    prefix_before_content=prefix_before_content,
+                                )
                     except Exception:
                         pass
                 err_body = e.read()
@@ -1159,6 +1263,10 @@ def make_handler(state: StrictProxyState):
                     return
                 return self._send_json(502, {'error': {'message': 'Upstream model server unavailable', 'type': 'proxy_error'}})
 
+            trigger_echo_retry = False
+            sent_http_headers = headers_already_sent
+            last_cid = sse_cid or ('chatcmpl-strict-' + uuid.uuid4().hex[:12])
+            pending_prefix = prefix_before_content
             with resp:
                 ct = resp.headers.get('Content-Type', 'application/json')
                 if is_stream or 'text/event-stream' in ct:
@@ -1168,7 +1276,14 @@ def make_handler(state: StrictProxyState):
                         self.send_header('Cache-Control', 'no-cache')
                         self.send_header('Connection', 'close')
                         self.end_headers()
-                    if not recover_tools and not headers_already_sent:
+                        sent_http_headers = True
+                    if (
+                        not recover_tools
+                        and not headers_already_sent
+                        and not suppress_thinking
+                        and not suppress_echo_of
+                        and not prefix_before_content
+                    ):
                         while True:
                             chunk = resp.read(4096)
                             if not chunk:
@@ -1178,19 +1293,88 @@ def make_handler(state: StrictProxyState):
                         self.close_connection = True
                         return
 
-                    # Streaming SSE with guarded <tool_call> recovery (and optional continuation onto open SSE stream)
+                    # Streaming SSE with guarded <tool_call> recovery, thinking suppression, and echo abort
                     flt = LeakedToolCallFilter(recover_tools, has_skill_split, state) if recover_tools else None
                     native_by_idx: dict[int, dict[str, Any]] = {}
-                    last_cid = sse_cid or ('chatcmpl-strict-' + uuid.uuid4().hex[:12])
                     last_model = ''
                     last_created = int(time.time())
                     emitted_recovered = False
+                    think_state = 'init' if suppress_thinking else 'done'
+                    think_buf = ''
+                    echo_ref = suppress_echo_of.lstrip() if (suppress_echo_of and echo_retry_body is not None) else ''
+                    echo_active = len(echo_ref) >= 40
+                    echo_state = 'checking' if echo_active else 'passed'
+                    echo_buf = ''
+
+                    def _apply_prefix(text: str) -> str:
+                        nonlocal pending_prefix
+                        if pending_prefix and text:
+                            out = pending_prefix + text
+                            pending_prefix = ''
+                            return out
+                        return text
 
                     def _emit_sse(obj: dict[str, Any]) -> None:
                         if sse_cid:
                             obj['id'] = sse_cid
                         self.wfile.write(f'data: {json.dumps(obj, ensure_ascii=False)}\n\n'.encode('utf8'))
                         self.wfile.flush()
+
+                    def _strip_leading_think(piece: str) -> str:
+                        nonlocal think_state, think_buf
+                        if think_state != 'init':
+                            return piece
+                        think_buf += piece
+                        lst = think_buf.lstrip()
+                        if not lst:
+                            return ''
+                        head = lst[:min(len(lst), 7)].lower()
+                        if '<think>'.startswith(head) and (len(lst) < 7 or head == '<think>'):
+                            if len(lst) < 7:
+                                return ''
+                            close_idx = lst.lower().find('</think>', 7)
+                            if close_idx == -1:
+                                return ''
+                            rem = lst[close_idx + 8:].lstrip()
+                            think_state = 'done'
+                            think_buf = ''
+                            return rem
+                        think_state = 'done'
+                        out = think_buf
+                        think_buf = ''
+                        return out
+
+                    def _check_echo(piece: str) -> str:
+                        nonlocal echo_state, echo_buf, trigger_echo_retry
+                        if echo_state != 'checking' or not piece:
+                            return piece
+                        echo_buf += piece
+                        probe = echo_buf.lstrip()
+                        if not probe:
+                            return ''
+                        if not echo_ref.startswith(probe):
+                            echo_state = 'passed'
+                            out = echo_buf
+                            echo_buf = ''
+                            return out
+                        if len(probe) >= 100:
+                            trigger_echo_retry = True
+                            return ''
+                        return ''
+
+                    def _finalize_echo_buf() -> str:
+                        nonlocal echo_state, echo_buf, trigger_echo_retry
+                        if echo_state != 'checking' or not echo_buf:
+                            return ''
+                        probe = echo_buf.strip()
+                        if probe and probe == echo_ref.rstrip():
+                            trigger_echo_retry = True
+                            echo_buf = ''
+                            return ''
+                        echo_state = 'passed'
+                        out = echo_buf
+                        echo_buf = ''
+                        return out
 
                     def _native_completed() -> list[dict[str, Any]]:
                         return [
@@ -1218,7 +1402,7 @@ def make_handler(state: StrictProxyState):
                                     'object': 'chat.completion.chunk',
                                     'created': last_created,
                                     'model': last_model,
-                                    'choices': [{'index': 0, 'delta': {'content': rem_text}, 'finish_reason': None}],
+                                    'choices': [{'index': 0, 'delta': {'content': _apply_prefix(rem_text)}, 'finish_reason': None}],
                                 })
                             if rec_calls:
                                 base_idx = (max(native_by_idx) + 1) if native_by_idx else 0
@@ -1255,6 +1439,19 @@ def make_handler(state: StrictProxyState):
                             continue
                         payload_str = stripped[5:].strip()
                         if payload_str == '[DONE]':
+                            flushed_echo = _finalize_echo_buf()
+                            if trigger_echo_retry:
+                                break
+                            if flushed_echo:
+                                out_txt = flt.feed(flushed_echo) if flt is not None else flushed_echo
+                                if out_txt:
+                                    _emit_sse({
+                                        'id': last_cid,
+                                        'object': 'chat.completion.chunk',
+                                        'created': last_created,
+                                        'model': last_model,
+                                        'choices': [{'index': 0, 'delta': {'content': _apply_prefix(out_txt)}, 'finish_reason': None}],
+                                    })
                             _flush_pending(None)
                             self.wfile.write(b'data: [DONE]\n\n')
                             self.wfile.flush()
@@ -1280,6 +1477,9 @@ def make_handler(state: StrictProxyState):
                         if isinstance(delta, dict):
                             if headers_already_sent and delta.get('role') == 'assistant':
                                 delta.pop('role', None)
+                            if suppress_thinking:
+                                delta.pop('reasoning_content', None)
+                                delta.pop('reasoning', None)
                             if flt is not None:
                                 # Track upstream native tool_calls for deduplication
                                 if isinstance(delta.get('tool_calls'), list):
@@ -1295,18 +1495,34 @@ def make_handler(state: StrictProxyState):
                                             slot['name'] += str(fn['name'])
                                         if fn.get('arguments'):
                                             slot['arguments'] += str(fn['arguments'])
-                                content_piece = delta.get('content')
-                                if isinstance(content_piece, str) and content_piece:
-                                    filtered = flt.feed(content_piece)
-                                    if filtered:
-                                        delta['content'] = filtered
-                                    else:
-                                        delta.pop('content', None)
-                                        if not delta and ch0.get('finish_reason') is None and not evt.get('usage'):
-                                            continue
+                            content_piece = delta.get('content')
+                            if isinstance(content_piece, str) and content_piece:
+                                proc_piece = content_piece
+                                if suppress_thinking:
+                                    proc_piece = _strip_leading_think(proc_piece)
+                                if proc_piece and echo_state == 'checking':
+                                    proc_piece = _check_echo(proc_piece)
+                                    if trigger_echo_retry:
+                                        break
+                                if proc_piece and flt is not None:
+                                    proc_piece = flt.feed(proc_piece)
+                                if proc_piece:
+                                    delta['content'] = _apply_prefix(proc_piece)
+                                else:
+                                    delta.pop('content', None)
                             if not delta and ch0.get('finish_reason') is None and not evt.get('usage'):
                                 continue
                         if ch0.get('finish_reason') is not None:
+                            flushed_echo = _finalize_echo_buf()
+                            if trigger_echo_retry:
+                                break
+                            if flushed_echo:
+                                out_txt = flt.feed(flushed_echo) if flt is not None else flushed_echo
+                                if out_txt:
+                                    if not isinstance(delta, dict):
+                                        delta = {}
+                                    prev_c = delta.get('content') if isinstance(delta.get('content'), str) else ''
+                                    delta['content'] = _apply_prefix(out_txt) + prev_c
                             if isinstance(delta, dict) and delta:
                                 content_evt = {
                                     'id': last_cid,
@@ -1320,42 +1536,91 @@ def make_handler(state: StrictProxyState):
                             _flush_pending(evt)
                         else:
                             _emit_sse(evt)
-                    _flush_pending(None)
-                    self.close_connection = True
+                    if not trigger_echo_retry:
+                        flushed_echo = _finalize_echo_buf()
+                        if not trigger_echo_retry and flushed_echo:
+                            out_txt = flt.feed(flushed_echo) if flt is not None else flushed_echo
+                            if out_txt:
+                                _emit_sse({
+                                    'id': last_cid,
+                                    'object': 'chat.completion.chunk',
+                                    'created': last_created,
+                                    'model': last_model,
+                                    'choices': [{'index': 0, 'delta': {'content': _apply_prefix(out_txt)}, 'finish_reason': None}],
+                                })
+                        if not trigger_echo_retry:
+                            _flush_pending(None)
+                            self.close_connection = True
                 else:
                     data = resp.read()
-                    if resp.status == 200 and (recover_tools or prepend_reasoning):
+                    if resp.status == 200 and (recover_tools or prepend_reasoning or suppress_thinking or suppress_echo_of or prefix_before_content):
                         try:
                             obj = json.loads(data.decode('utf8'))
                             choices = obj.get('choices') or []
                             if choices and isinstance(choices[0], dict):
                                 msg = choices[0].get('message') or {}
                                 changed = False
-                                if prepend_reasoning and not msg.get('reasoning_content'):
-                                    msg['reasoning_content'] = prepend_reasoning
-                                    changed = True
-                                txt = msg.get('content')
-                                if recover_tools and isinstance(txt, str) and TOOL_CALL_OPEN in txt:
-                                    flt = LeakedToolCallFilter(recover_tools, has_skill_split, state)
-                                    cleaned = flt.feed(txt)
-                                    native_tcs = list(msg.get('tool_calls') or [])
-                                    rem, rec_calls = flt.finalize(native_tcs)
-                                    final_txt = (cleaned + rem).strip()
-                                    if rec_calls or (cleaned + rem) != txt:
-                                        msg['content'] = final_txt or None
-                                        if rec_calls:
-                                            msg['tool_calls'] = native_tcs + rec_calls
-                                            choices[0]['finish_reason'] = 'tool_calls'
+                                if suppress_thinking:
+                                    if msg.pop('reasoning_content', None) is not None:
                                         changed = True
-                                if changed:
-                                    data = json.dumps(obj, ensure_ascii=False).encode('utf8')
+                                    if msg.pop('reasoning', None) is not None:
+                                        changed = True
+                                    if isinstance(msg.get('content'), str):
+                                        eth, stripped_c = _split_content_thinking(msg['content'])
+                                        if eth:
+                                            msg['content'] = stripped_c
+                                            changed = True
+                                echo_ref = suppress_echo_of.lstrip() if (suppress_echo_of and echo_retry_body is not None) else ''
+                                if len(echo_ref) >= 40:
+                                    probe = (msg.get('content') or '').strip()
+                                    if probe and (probe == echo_ref.rstrip() or (len(probe) >= 100 and echo_ref.startswith(probe[:100]))):
+                                        trigger_echo_retry = True
+                                if not trigger_echo_retry:
+                                    if prepend_reasoning and not msg.get('reasoning_content'):
+                                        msg['reasoning_content'] = prepend_reasoning
+                                        changed = True
+                                    txt = msg.get('content')
+                                    if recover_tools and isinstance(txt, str) and TOOL_CALL_OPEN in txt:
+                                        flt = LeakedToolCallFilter(recover_tools, has_skill_split, state)
+                                        cleaned = flt.feed(txt)
+                                        native_tcs = list(msg.get('tool_calls') or [])
+                                        rem, rec_calls = flt.finalize(native_tcs)
+                                        final_txt = (cleaned + rem).strip()
+                                        if rec_calls or (cleaned + rem) != txt:
+                                            msg['content'] = final_txt or None
+                                            if rec_calls:
+                                                msg['tool_calls'] = native_tcs + rec_calls
+                                                choices[0]['finish_reason'] = 'tool_calls'
+                                            changed = True
+                                    if prefix_before_content and isinstance(msg.get('content'), str) and msg['content']:
+                                        msg['content'] = prefix_before_content + msg['content']
+                                        changed = True
+                                    if changed:
+                                        data = json.dumps(obj, ensure_ascii=False).encode('utf8')
                         except Exception:
                             pass
-                    self.send_response(resp.status)
-                    self.send_header('Content-Type', ct)
-                    self.send_header('Content-Length', str(len(data)))
-                    self.end_headers()
-                    self.wfile.write(data)
+                    if not trigger_echo_retry:
+                        self.send_response(resp.status)
+                        self.send_header('Content-Type', ct)
+                        self.send_header('Content-Length', str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+            if trigger_echo_retry and echo_retry_body is not None:
+                state.inc('echo_retries')
+                return self._forward_raw(
+                    method,
+                    path,
+                    echo_retry_body,
+                    headers,
+                    is_stream,
+                    recover_tools=recover_tools,
+                    has_skill_split=has_skill_split,
+                    headers_already_sent=sent_http_headers,
+                    sse_cid=last_cid if is_stream else sse_cid,
+                    prepend_reasoning='' if is_stream else prepend_reasoning,
+                    suppress_thinking=True,
+                    prefix_before_content=pending_prefix,
+                )
 
         def do_GET(self) -> None:
             if self.path == '/__strict/status':
@@ -1445,8 +1710,14 @@ def make_handler(state: StrictProxyState):
                     self.close_connection = True
                     return
                 return self._send_json(200, make_text_completion(model_name, refusal, {}))
+            forced_name = (tool_choice.get('function') or {}).get('name') if isinstance(tool_choice, dict) and tool_choice.get('type') == 'function' else None
+            require_call = (tool_choice == 'required') or bool(forced_name)
+            after_tool = bool(messages) and str((messages[-1] or {}).get('role', '')).lower() == 'tool'
+            allow_status = after_tool and not require_call
             try:
-                schema, valid_names, has_skill_split = build_anyof_schema(tools, messages, tool_choice)
+                schema, valid_names, has_skill_split = build_anyof_schema(
+                    tools, messages, tool_choice, allow_status=allow_status,
+                )
             except Exception:
                 state.inc('fallbacks')
                 return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
@@ -1466,9 +1737,8 @@ def make_handler(state: StrictProxyState):
                 else 0
             )
 
-            forced_name = (tool_choice.get('function') or {}).get('name') if isinstance(tool_choice, dict) and tool_choice.get('type') == 'function' else None
             tool_summary = _format_tool_summary(tools, forced_name)
-            sys_add = STRICT_ADDENDUM
+            sys_add = STRICT_ADDENDUM + (POST_TOOL_STATUS_RULE if allow_status else '')
             if tool_summary:
                 sys_add += (
                     '\nDirect tools available (prefer a matching direct tool over load_skill; '
@@ -1476,7 +1746,12 @@ def make_handler(state: StrictProxyState):
                     + tool_summary
                 )
 
-            use_stream_anyof = is_stream and thinking_enabled
+            use_stream_anyof = is_stream and (thinking_enabled or allow_status)
+            valid_early_emit_names: set[str] = (
+                {n for n in valid_names if n.lower() not in SHELL_TOOL_NAMES and n != 'skill'}
+                | ({'load_skill', 'query_skills'} if has_skill_split else set())
+            ) if allow_status else set()
+            emitted_early_status = ''
             anyof_payload: dict[str, Any] = {
                 'model': payload.get('model'),
                 'messages': _merge_system_addendum(messages, sys_add),
@@ -1554,6 +1829,7 @@ def make_handler(state: StrictProxyState):
             )
             if is_sse_resp:
                 role_sent = False
+                early_status_checked = False
                 content_parts: list[str] = []
                 reasoning_parts: list[str] = []
                 try:
@@ -1607,17 +1883,53 @@ def make_handler(state: StrictProxyState):
                                 c_piece = delta.get('content')
                                 if isinstance(c_piece, str) and c_piece:
                                     content_parts.append(c_piece)
+                                    if allow_status and not early_status_checked:
+                                        raw_so_far = ''.join(content_parts)
+                                        if not (raw_so_far.lstrip().startswith('<think>') and '</think>' not in raw_so_far):
+                                            _, json_so_far = _split_content_thinking(raw_so_far)
+                                            m_early = EARLY_STATUS_RE.match(json_so_far)
+                                            if m_early:
+                                                early_status_checked = True
+                                                try:
+                                                    raw_st = json.loads('"' + m_early.group(1) + '"')
+                                                    first_t = json.loads('"' + m_early.group(2) + '"')
+                                                except Exception:
+                                                    raw_st = ''
+                                                    first_t = ''
+                                                if first_t in valid_early_emit_names:
+                                                    clean_st = _sanitize_status_note(raw_st, messages)
+                                                    if clean_st:
+                                                        _ensure_sse_headers()
+                                                        st_delta: dict[str, Any] = {'content': clean_st}
+                                                        if not role_sent:
+                                                            st_delta['role'] = 'assistant'
+                                                            role_sent = True
+                                                        st_evt = {
+                                                            'id': stream_cid,
+                                                            'object': 'chat.completion.chunk',
+                                                            'created': stream_created,
+                                                            'model': model_name,
+                                                            'choices': [{'index': 0, 'delta': st_delta, 'finish_reason': None}],
+                                                        }
+                                                        self.wfile.write(f'data: {json.dumps(st_evt, ensure_ascii=False)}\n\n'.encode('utf8'))
+                                                        self.wfile.flush()
+                                                        emitted_early_status = clean_st
+                                            elif len(json_so_far) > 2048:
+                                                early_status_checked = True
                 except Exception:
                     state.inc('fallbacks')
                     if headers_sent:
                         fb_payload = _make_post_thinking_reply_payload(
                             payload, messages, ''.join(reasoning_parts), keep_tools=True,
+                            already_emitted_status=emitted_early_status,
                         )
                         fb_bytes = json.dumps(fb_payload, ensure_ascii=False).encode('utf8')
                         return self._forward_raw(
                             'POST', self.path, fb_bytes, req_headers, True,
                             recover_tools=tools, has_skill_split=has_skill_split,
                             headers_already_sent=True, sse_cid=stream_cid,
+                            suppress_thinking=True,
+                            prefix_before_content='\n\n' if emitted_early_status else '',
                         )
                     return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream, recover_tools=tools, has_skill_split=has_skill_split)
                 streamed_reasoning = ''.join(reasoning_parts)
@@ -1647,12 +1959,15 @@ def make_handler(state: StrictProxyState):
                 if is_stream and headers_sent:
                     fb_payload = _make_post_thinking_reply_payload(
                         payload, messages, all_reasoning, keep_tools=True,
+                        already_emitted_status=emitted_early_status,
                     )
                     fb_bytes = json.dumps(fb_payload, ensure_ascii=False).encode('utf8')
                     return self._forward_raw(
                         'POST', self.path, fb_bytes, req_headers, True,
                         recover_tools=tools, has_skill_split=has_skill_split,
                         headers_already_sent=True, sse_cid=stream_cid,
+                        suppress_thinking=True,
+                        prefix_before_content='\n\n' if emitted_early_status else '',
                     )
                 return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream, recover_tools=tools, has_skill_split=has_skill_split)
 
@@ -1705,6 +2020,10 @@ def make_handler(state: StrictProxyState):
                     return
                 return self._send_json(200, make_text_completion(model_name, refusal, usage, reasoning_content=all_reasoning))
 
+            status_note = emitted_early_status
+            if not status_note and allow_status and parsed.get('mode') == 'tools' and isinstance(parsed.get('status'), str):
+                status_note = _sanitize_status_note(parsed.get('status'), messages)
+
             if tool_calls:
                 state.inc('anyof_calls')
                 if is_stream:
@@ -1715,6 +2034,7 @@ def make_handler(state: StrictProxyState):
                         tool_calls,
                         usage,
                         reasoning_content='' if already_streamed_role else all_reasoning,
+                        content='' if emitted_early_status else status_note,
                         cid=stream_cid,
                         created=stream_created,
                         include_role=not already_streamed_role,
@@ -1723,7 +2043,7 @@ def make_handler(state: StrictProxyState):
                     self.wfile.flush()
                     self.close_connection = True
                     return
-                return self._send_json(200, make_tool_calls_completion(model_name, tool_calls, usage, reasoning_content=all_reasoning))
+                return self._send_json(200, make_tool_calls_completion(model_name, tool_calls, usage, reasoning_content=all_reasoning, content=status_note or None))
 
             # Empty calls == [] -> unconstrained streaming reply.
             state.inc('anyof_empty')
@@ -1739,8 +2059,14 @@ def make_handler(state: StrictProxyState):
                     self.wfile.flush()
                 reply_payload = _make_post_thinking_reply_payload(
                     payload, messages, all_reasoning, keep_tools=False,
+                    include_reasoning=True, already_emitted_status=emitted_early_status,
+                )
+                retry_no_notes = _make_post_thinking_reply_payload(
+                    payload, messages, '', keep_tools=False,
+                    include_reasoning=False, already_emitted_status=emitted_early_status,
                 )
                 reply_bytes = json.dumps(reply_payload, ensure_ascii=False).encode('utf8')
+                retry_bytes = json.dumps(retry_no_notes, ensure_ascii=False).encode('utf8')
                 return self._forward_raw(
                     'POST',
                     self.path,
@@ -1752,6 +2078,10 @@ def make_handler(state: StrictProxyState):
                     headers_already_sent=headers_sent,
                     sse_cid=stream_cid if headers_sent else None,
                     prepend_reasoning='' if is_stream else all_reasoning,
+                    suppress_thinking=True,
+                    suppress_echo_of=all_reasoning,
+                    echo_retry_body=retry_bytes,
+                    prefix_before_content='\n\n' if emitted_early_status else '',
                 )
 
             # No thinking happened during anyOf (e.g., Thinking: Off or engine skipped thinking) -> normal unconstrained reply.
