@@ -225,6 +225,24 @@ def _resolve_web_shell_html(data: bytes) -> tuple[list[ResolvedEdit], str]:
 
 def _resolve_acp_agent(data: bytes) -> list[ResolvedEdit]:
     edits: list[ResolvedEdit] = []
+
+    m_batch_perm = _unique_match(
+        rb'if\(tools\.signal\.aborted\|\|current\?\.status!=="awaiting_approval"\|\|current\.confirmationDetails!==details\)\{return\}',
+        data,
+        'acpAgent:batch_unified_perm',
+    )
+    edits.append(
+        ResolvedEdit(
+            'batch_unified_perm',
+            'core',
+            m_batch_perm.end(),
+            0,
+            'const qtcPerm=qtcEvalUnifiedPerm(config,request.name,request.args,details);'
+            'if(qtcPerm){if(qtcPerm.allow){await details.onConfirm("proceed_once");return}'
+            'await cancel(state,details,qtcPerm.message);return}',
+        )
+    )
+
     m0 = _unique_match(
         rb'if\(details\.type==="ask_user_question"&&cancelReason!=="timeout"&&cancelReason!=="session_closed"\)\{questionDeclined=true\}'
         rb'(?=stopBatch\(\);await cancel\(state,details,)',
@@ -240,6 +258,25 @@ def _resolve_acp_agent(data: bytes) -> list[ResolvedEdit]:
             'if(!isExitPlanMode&&qtcExplicitRefusal(output,offeredOptions,details)){\n'
             '   await cancel(state,details,qtcRefusedAction(request.name));return\n'
             '  }\n  ',
+        )
+    )
+
+    m_single_perm = _unique_match(
+        rb',"stopAfterPermissionCancel"\);let output;let outcome;(?:let answers;)?(?=try\{const elicitation=await maybeAskUserViaElicitation\()',
+        data,
+        'acpAgent:single_unified_perm',
+    )
+    edits.append(
+        ResolvedEdit(
+            'single_unified_perm',
+            'core',
+            m_single_perm.end(),
+            0,
+            'const qtcPerm=qtcEvalUnifiedPerm(this.config,toolName,args,confirmationDetails);'
+            'if(qtcPerm){if(qtcPerm.allow){outcome="proceed_once";output={};}else{'
+            'try{await confirmationDetails.onConfirm("cancel",{cancelMessage:qtcPerm.message})}catch{}'
+            'return earlyErrorResponse(new Error(qtcPerm.message),toolName,'
+            '{status:"cancelled",executionStatus:"not_started",stopAfterPermissionCancel:false})}}else ',
         )
     )
 
@@ -281,7 +318,97 @@ def _resolve_acp_agent(data: bytes) -> list[ResolvedEdit]:
             'core',
             len(data),
             0,
-            '\nfunction qtcRefusedAction(name){\n'
+            '\nimport * as qtcPermFs from "node:fs";\n'
+            'import * as qtcPermPath from "node:path";\n'
+            'import * as qtcPermOs from "node:os";\n'
+            'const QTC_PERM_WRITE_TOOLS=new Set(["edit","write_file","notebook_edit","replace","create_file","multi_edit"]);\n'
+            'const QTC_PERM_READ_TOOLS=new Set(["read_file","grep_search","glob","list_directory","lsp","zoom_image"]);\n'
+            'const QTC_PERM_SHELL_TOOLS=new Set(["run_shell_command","shell","bash","execute_command","execute"]);\n'
+            'const QTC_PERM_BROWSER_ACTS=new Set(["status","start","open","snapshot","links","click","title","url","back","forward","reload","tabs","new-tab","tab","close-tab","view","view-again","cf","close","destination","download-status","enter"]);\n'
+            'function qtcIsSafeVeilBrowserCmd(rawCmd,homeDir){\n'
+            ' if(typeof rawCmd!=="string")return false;\n'
+            ' const cmd=rawCmd.trim();\n'
+            ' if(!cmd||cmd.length>2048||/[\\r\\n|;><`!]|(?:\\$\\()/.test(cmd))return false;\n'
+            ' if(/\\b(?:brave|chrome|file):\\/\\/|javascript:|\\bagent-browser\\.exe\\b|--cdp\\b|\\bfull_access\\.py\\b|\\bsite_guard\\.py\\b|\\bprivacy\\.json\\b/i.test(cmd))return false;\n'
+            ' if(/%[a-z_][a-z0-9_()-]*%/i.test(cmd)||/%(?![0-9a-f]{2})/i.test(cmd))return false;\n'
+            ' const toks=[];let i=0;\n'
+            ' while(i<cmd.length){\n'
+            '  while(i<cmd.length&&/\\s/.test(cmd[i]))i+=1;\n'
+            '  if(i>=cmd.length)break;\n'
+            '  const ch=cmd[i];\n'
+            '  if(ch===\'"\'||ch==="\'"){\n'
+            '   const end=cmd.indexOf(ch,i+1);\n'
+            '   if(end===-1||(end+1<cmd.length&&!/\\s/.test(cmd[end+1])))return false;\n'
+            '   toks.push(cmd.slice(i+1,end));i=end+1;\n'
+            '  }else{\n'
+            '   const start=i;\n'
+            '   while(i<cmd.length&&!/\\s/.test(cmd[i])){if(\'"\\\'&^()$\'.includes(cmd[i]))return false;i+=1;}\n'
+            '   toks.push(cmd.slice(start,i));\n'
+            '  }\n'
+            ' }\n'
+            ' if(toks.length<2||toks.length>5)return false;\n'
+            ' const np=s=>s.replace(/\\\\/g,"/").toLowerCase();\n'
+            ' const hp=String(homeDir||"").replace(/\\\\/g,"/").replace(/\\/+$/,"").toLowerCase();\n'
+            ' const t0=np(toks[0]);let ai=-1;\n'
+            ' if(t0==="veil-browser.cmd"||t0==="veil-browser"||(hp&&t0===hp+"/qwen4-local/documenttools/qwen-bin/veil-browser.cmd")){ai=1}\n'
+            ' else if(hp&&t0===hp+"/qwen4-local/venv/scripts/python.exe"){\n'
+            '  let k=1;if(toks[k]==="-B"||toks[k]==="-b")k+=1;\n'
+            '  if(k<toks.length&&np(toks[k])===hp+"/qwen4-local/browser/browser.py")ai=k+1;\n'
+            ' }\n'
+            ' if(ai<0||ai>=toks.length)return false;\n'
+            ' return QTC_PERM_BROWSER_ACTS.has(toks[ai].toLowerCase())&&(toks.length-ai-1)<=1;\n'
+            '}\n'
+            'function qtcEvalUnifiedPerm(config,toolName,args,details){\n'
+            ' const lower=String(toolName||"").toLowerCase();\n'
+            ' if(!lower||details?.type==="ask_user_question"||lower==="ask_user_question"||lower==="enter_plan_mode"||lower==="exit_plan_mode")return null;\n'
+            ' const p=args&&typeof args==="object"?args:{};\n'
+            ' const cwd=config?.getTargetDir?.()||process.cwd();\n'
+            ' const realHome=process.env.VEIL_REAL_USERPROFILE||process.env.USERPROFILE||qtcPermOs.homedir();\n'
+            ' const targetRaw=p.file_path||p.path||p.notebook_path||p.dir_path||p.directory||"";\n'
+            ' const targetAbs=(typeof targetRaw==="string"&&targetRaw.trim())?qtcPermPath.resolve(cwd,targetRaw):"";\n'
+            ' const targetRes=targetAbs.toLowerCase();\n'
+            ' const isUnder=(fp,root)=>{\n'
+            '  if(!fp||!root)return false;\n'
+            '  const r=qtcPermPath.resolve(root).toLowerCase();\n'
+            '  return fp===r||fp.startsWith(r+qtcPermPath.sep);\n'
+            ' };\n'
+            ' if(process.env.VEIL_TEMP_INSTANCE==="1"){\n'
+            '  const realQwen=qtcPermPath.join(realHome,".qwen");\n'
+            '  const realMem=qtcPermPath.join(realQwen,"memories");\n'
+            '  const volMem=process.env.VEIL_TEMP_VOLATILE_MEM||"";\n'
+            '  if(QTC_PERM_WRITE_TOOLS.has(lower)){\n'
+            '   const bn=targetRes?qtcPermPath.basename(targetRes):"";\n'
+            '   if(isUnder(targetRes,realQwen)||isUnder(targetRes,volMem)||bn==="qwen.md"||bn==="qwen.local.md"){\n'
+            '    return{allow:false,message:"Writing to ~/.qwen, memories, or QWEN.md is blocked in Temporary Chat."};\n'
+            '   }\n'
+            '  }\n'
+            '  if(QTC_PERM_READ_TOOLS.has(lower)){\n'
+            '   if(process.env.VEIL_TEMP_PERSONALIZED!=="1"&&isUnder(targetRes,realMem)){\n'
+            '    return{allow:false,message:"Reading saved user memories is disabled in Unpersonalized Temporary Chat."};\n'
+            '   }\n'
+            '   if(process.env.VEIL_TEMP_PERSONALIZED==="1"&&volMem&&isUnder(targetRes,volMem)){\n'
+            '    return{allow:true};\n'
+            '   }\n'
+            '  }\n'
+            ' }\n'
+            ' const mode=config?.getApprovalMode?.()||"default";\n'
+            ' if(mode!=="auto"&&mode!=="auto-edit")return null;\n'
+            ' try{\n'
+            '  const pm=config?.getPermissionManager?.();\n'
+            '  if(pm){\n'
+            '   const pmCtx={toolName,filePath:targetAbs||void 0,command:typeof p.command==="string"?p.command:void 0,toolParams:p};\n'
+            '   if(pm.findMatchingDenyRule?.(pmCtx)||pm.hasMatchingAskRule?.(pmCtx))return null;\n'
+            '  }\n'
+            ' }catch{}\n'
+            ' if(QTC_PERM_READ_TOOLS.has(lower)||lower==="skill"){return{allow:true}}\n'
+            ' if(mode==="auto"&&QTC_PERM_SHELL_TOOLS.has(lower)&&qtcIsSafeVeilBrowserCmd(p.command,realHome)){\n'
+            '  const bRoot=qtcPermPath.join(realHome,"Qwen4-Local","Browser");\n'
+            '  const fullOn=[qtcPermPath.join(bRoot,"FULL_ACCESS"),qtcPermPath.join(bRoot,"FULL_ACCESS_NEXT_SESSION"),qtcPermPath.join(bRoot,"BraveProfile","FULL_ACCESS")].some(f=>{try{return qtcPermFs.statSync(f).isFile()}catch{return false}});\n'
+            '  if(fullOn)return{allow:true};\n'
+            ' }\n'
+            ' return null;\n'
+            '}\n'
+            'function qtcRefusedAction(name){\n'
             ' const label=/^(run_shell_command|bash|shell)$/i.test(name)?"command":"tool request";\n'
             ' return "Permission decision: The user declined this specific "+label+" ("+name+"). '
             'It was not executed. Continue other permitted work. Do not retry unless the user explicitly '
@@ -295,6 +422,7 @@ def _resolve_acp_agent(data: bytes) -> list[ResolvedEdit]:
             '}\n',
         )
     )
+    edits.sort(key=lambda e: e.offset)
     return edits
 
 
