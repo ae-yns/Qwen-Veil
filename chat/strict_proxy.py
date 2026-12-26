@@ -570,7 +570,7 @@ STRICT_ADDENDUM = (
     '- Emit at most 1 shell command per turn. Never run veil-browser.cmd enable/disable/test, brave://, chrome://, file://, javascript:, agent-browser.exe, or --cdp (use mode="chat" to refuse).\n'
     '- You may batch up to 4 independent read_file/write_file calls together on distinct paths.\n'
     '- Do NOT re-invoke a skill that is already loaded earlier in this conversation.\n'
-    '- Optional "status" (mode="tools" only, after "calls"): 1 brief plain sentence on key findings before the next tool; omit on routine lookups.'
+    '- "status" (mode="tools" only, after "calls"): 1 brief, grounded plain sentence on what you found or are doing next when helpful during multi-step work; use "" when routine or self-explanatory.'
 )
 EXPLICIT_SKILL_ARGS_RE = re.compile(r'(?:^|\s)/[a-z][a-z0-9_-]{2,}|\bargs?\b|\barguments?\b|\bpassing\b|--[a-z]', re.I)
 
@@ -693,7 +693,7 @@ def _format_tool_summary(tools: list[dict[str, Any]], forced_name: str | None = 
             continue
         raw_desc = str(fn.get('description') or '').strip()
         is_rich = name.lower() in RICH_DESC_TOOLS
-        desc_limit = 2400 if is_rich else 420
+        desc_limit = 3600 if is_rich else 420
         param_limit = 500 if is_rich else 300
         if is_rich:
             # Preserve line structure (e.g., Windows PowerShell/cmd.exe quoting & tool rules) while trimming blank bloat
@@ -980,15 +980,19 @@ def build_anyof_schema(
         'maxItems': MAX_PARALLEL_CALLS,
         'items': {'anyOf': branches} if len(branches) > 1 else branches[0],
     }
-    # Place `calls` BEFORE optional `status` so the grammar never dangles a free-text
-    # field right after `mode:"tools"` (which can bait an answer-ready model into calling a tool).
+    # Place `calls` BEFORE `status` so the grammar never dangles a free-text field
+    # right after `mode:"tools"` (which can bait an answer-ready model into calling a tool).
+    # Requiring `status` after `calls` (with "" allowed when silent) avoids JSON `}` early-close
+    # bias so progress updates occur naturally like stock Qwen Code.
     tools_props: dict[str, Any] = {'mode': {'const': 'tools'}, 'calls': arr_schema}
+    tools_req: list[str] = ['mode', 'calls']
     if allow_status and not require_call:
         tools_props['status'] = {'type': 'string'}
+        tools_req.append('status')
     tools_branch = {
         'type': 'object',
         'properties': tools_props,
-        'required': ['mode', 'calls'],
+        'required': tools_req,
         'additionalProperties': False,
     }
     if require_call:
@@ -2007,8 +2011,7 @@ def make_handler(state: StrictProxyState):
                 return self._send_json(200, make_text_completion(model_name, refusal, {}))
             forced_name = (tool_choice.get('function') or {}).get('name') if isinstance(tool_choice, dict) and tool_choice.get('type') == 'function' else None
             require_call = (tool_choice == 'required') or bool(forced_name)
-            after_tool = bool(messages) and str((messages[-1] or {}).get('role', '')).lower() == 'tool'
-            allow_status = after_tool and not require_call
+            allow_status = not require_call
             try:
                 schema, valid_names, has_skill_split = build_anyof_schema(
                     tools, messages, tool_choice, allow_status=allow_status,
