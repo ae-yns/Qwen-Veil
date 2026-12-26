@@ -69,10 +69,24 @@ Suites (`EXP_` = isolated experiment suite):
 - **Blind un-hinted 13-task suite (all 12 skills standalone):** **`12/13 (92.3%)`** true first-run pass (`11/13` strict script score due to `plain` BibTeX lowercasing `'Local document pipelines'`). Only genuine miss: `B05_pdf` saved 1 rotated page instead of 3 (multi-page rotation note added to `skills/local-pdf/SKILL.md`; not re-run yet).
 - **Live Brave 23-subcommand check (allowlisted benign domains):** `31/37` Run 1 + `34/37` Run 2 = **`37/37` unique behaviors verified across both runs**; minimized-window CDP reads, `fill`, `type`, `enter`, and `click` all succeeded (`view` restores the window).
 
+## Real-work multi-turn & `cmd.exe` shell benchmarks (`0.31.1` + `Basalt-Ada v0.11.0-ada.2`)
+
+Tested end-to-end against **Qwen4-35B-A3B (`Q4_K_XL`)** on `Basalt-Ada v0.11.0-ada.2` (`total_slots: 1`) through the real Qwen Code Desktop `0.31.1` runtime, Temporary Chat CLI, and updated `chat/strict_proxy.py`:
+
+- **Step 1 → Step 2 KV cache reuse:** `1428 / 1433` tokens cached (**`99.65%`**, `prompt_n=95`) with trailing-system Step-2 directive vs `0 / 1375` (`0%`) when mutating `messages[0]`.
+- **Real Windows `cmd.exe /d /s /c` + native tools (`0.31.1` exact tool schemas):** **`5/5`** real `cmd.exe` commands succeeded with `rc=0` (path with spaces & quoting, chained `mkdir && dir`, `findstr /C:"ERROR" *.log`, `python -c` nested JSON quoting, `dir /b /o:n`), **`4/4`** native tool / direct-answer checks passed (`read_file`, `edit`, `grep_search`, post-tool final answer in `1.5s`), and **`ask_user_question`** produced structured `header` + `options` prompts (`fallbacks: 0`, `echo_retries: 0`, `empty_retries: 0`).
+- **Unseen 4-workflow real-work generalization suite (`4/4 PASS`):**
+  - **G1 (CSV parser bugfix + `edit` + `python verify_stats.py`, `auto-edit`, `18.5s`):** 3× parallel `read_file` → `edit` → `run_shell_command`; `0` read/edit prompts, `ALL_CHECKS_PASSED` (`rc=0`), 3 grounded mid-turn progress updates.
+  - **G2 (external folder parallel search + live effort `low→high→low` + mid-run interrupt & continue, `auto` + No workspace, `16.5s` + `5.4s`):** parallel `grep_search` + `glob` (`capped_mixed: 0`) → 3× parallel `read_file`, `0` approval prompts; mid-run interrupt aborted upstream cleanly (`client_aborts: 1`, `fallbacks: 0`, `2.03s`) and continuation answered directly from live session context with `0` extra tool calls.
+  - **G3 (`ask_user_question` → `slugify.py` creation & execution, `auto-edit`, `15.6s`):** structured question card answered via index key `"0"` → created working `slugify.py` (`slugify("Hello World Test") == "hello_world_test"`).
+  - **G4 (Personalized memory recall in `default` Ask Approval mode, `14.1s`):** read-only volatile memory mirror queried via `glob` + `read_file` with `0` approval prompts, **`0` background LLM calls** in a 3s post-turn window, and **`0` leaked chat files**.
+- **Fault-injection proxy tests:** mid-prefill disconnect abort (`0.39s`, `fallbacks: 0`), mid-stream disconnect abort (`0.28s`, `fallbacks: 0`), accidental `mode="tools"` + `calls: []` rescue, trailing-system HTTP `400` single-system fallback, and `3/3` empty-stop / stray-sentinel / unclosed-`<think>` 1-shot retries (`empty_retries: 3`, single `[DONE]`).
+
 ## Known limits and untested items
 
 - Benchmarks ran on one local model (**Qwen4-35B-A3B (`Q4_K_XL`)**); results will vary on other models or quantizations.
-- Clean disposable `0.30.9` Veil installs (all 4 presets + custom combinations), atomic `--update` from the NSIS `.exe` (extracted via 7-Zip without running the installer), simulated staging-failure rollback, `components.py`, `downloads.py`, `Veil.py --check`, and visual rendering of `Strict: ON`, Brave controls, and Temporary Chat on `0.30.9` all passed (`4231/4231` stock files). Standalone offline-locked Brave `Window-UI` launch testing and live click-through of Temporary Chat Markdown rendering, `window.__qtcOpenSaved`, and No-tools file attachments on `0.30.9` remain pending.
+- Clean disposable **`0.30.9`** pinned installs (`4231/4231` stock files) and **`0.31.1`** dynamic installs (`4769/4769` stock files, `28` edits across `9` files, `416/416` `.gz` web-shell sidecars synced with `0` stale), live headless `Accept-Encoding: br, gzip` staging self-tests, atomic `--update` from the NSIS `.exe` (extracted via 7-Zip without running the installer), simulated staging-failure rollback, `components.py`, `downloads.py`, and `Veil.py --check` all passed.
+- Standalone offline-locked Brave `Window-UI` launch testing and live click-through of Temporary Chat Markdown rendering, `window.__qtcOpenSaved`, and No-tools file attachments remain recommended on a clean PC.
 - `duck_search.py` flaked once live (`Brave could not confirm DuckDuckGo`) without an automatic retry.
 - `B05_pdf` was not re-run after adding the multi-page rotation tip.
-- The 8 patch specs in `patches/` are now pinned to `Qwen Code Desktop 0.30.9` (commit `07cb75e1f5f832789a375628bdbe96a836738a66`).
+- The 8 patch specs in `patches/` are pinned to `Qwen Code Desktop 0.30.9` (commit `07cb75e1f5f832789a375628bdbe96a836738a66`), with `patch_engine.py` dynamically resolving compatible newer releases (`0.31.1` verified).
