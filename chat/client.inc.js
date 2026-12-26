@@ -692,6 +692,7 @@ function showLocalTemporaryChat() {
   history: [],
   queue: [],
   running: false,
+  statusHint: '',
   cancelArmed: false,
   clearArmed: false,
   stoppedExplicitly: false,
@@ -1161,7 +1162,8 @@ function showLocalTemporaryChat() {
   const label = effortId === 'off' ? 'Thinking Off' : (EFFORT_MODES.find((x) => x.id === effortId)?.label || effortId);
   try {
    await apiPost({ sessionId: state.sessionId, setEffort: effortId });
-   showToast(state.running ? `Reasoning → ${label} (applies on next step)` : `Reasoning → ${label}`);
+   const suffix = state.skill === '_none' ? ' (applies on next message)' : ' (applies on next step)';
+   showToast(state.running ? `Reasoning → ${label}${suffix}` : `Reasoning → ${label}`);
   } catch {}
  };
 
@@ -1927,6 +1929,7 @@ function showLocalTemporaryChat() {
   state.attachments.length = 0;
   state.queue.length = 0;
   state.running = false;
+  state.statusHint = '';
   state.stoppedExplicitly = false;
   disarmKeys();
   stopStreamBar();
@@ -2004,7 +2007,8 @@ function showLocalTemporaryChat() {
   streamBar.hidden = false;
   const sec = Math.max(0, Math.floor((Date.now() - streamStartMs) / 1000));
   const estTok = Math.floor(streamEstChars / 4);
-  streamMeta.textContent = estTok > 0 ? `${fmtDuration(sec)} · ↓ ${estTok.toLocaleString()} tokens` : fmtDuration(sec);
+  const baseMeta = estTok > 0 ? `${fmtDuration(sec)} · ↓ ${estTok.toLocaleString()} tokens` : fmtDuration(sec);
+  streamMeta.textContent = state.statusHint ? `${state.statusHint} · ${baseMeta}` : baseMeta;
   streamCancelBtn.textContent = state.cancelArmed ? 'Press Esc again to stop' : 'esc to cancel';
   if (state.cancelArmed) streamCancelBtn.setAttribute('data-armed', 'true');
   else streamCancelBtn.removeAttribute('data-armed');
@@ -2222,6 +2226,7 @@ ${existing}` : existing) : (item.text || '');
   const saveTurn={text,answer:'',thought:'',model:state.model,files:sentAttachments.slice(),stopped:true};
   saveTurns.push(saveTurn);
   state.running = true;
+  state.statusHint = '';
   const controller = state.abortController = new AbortController();
   d.classList.add('qtc-has-msgs');
   welcome.hidden = true;
@@ -2407,6 +2412,11 @@ ${existing}` : existing) : (item.text || '');
      let ev;
      try { ev = JSON.parse(line); } catch { return; }
      if (ev.notice) showToast(ev.notice);
+     if (typeof ev.statusHint === 'string') {
+      state.statusHint = ev.statusHint;
+      renderStreamBar();
+      return;
+     }
      if (ev.error) throw Error(ev.error);
      if (ev.session) {
       state.sessionId = ev.session;
@@ -2601,6 +2611,7 @@ ${existing}` : existing) : (item.text || '');
    if (mySeq === activeTurnSeq) {
     const autoNext = d.isConnected && !controller.signal.aborted && !state.stoppedExplicitly && !turnFailed && state.queue.length > 0;
     state.running = false;
+    state.statusHint = '';
     state.abortController = null;
     disarmKeys();
     stopStreamBar();

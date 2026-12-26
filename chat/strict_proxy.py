@@ -189,8 +189,15 @@ FORBIDDEN_BROWSER_RE = re.compile(
 SKILL_LINE_RE = re.compile(r'^\s*[-*]\s*([a-z][a-z0-9_-]+)\s*(?::|—|–|-)\s+', re.M)
 TOOL_CALL_OPEN = '<tool_call>'
 TOOL_CALL_CLOSE = '</tool_call>'
+FUNC_OPEN_PREFIX = '<function='
+FUNC_CLOSE = '</function>'
 XML_FUNC_RE = re.compile(r'^\s*<function=([A-Za-z0-9_.-]+)\s*>', re.S)
 XML_PARAM_RE = re.compile(r'<parameter=([A-Za-z0-9_.-]+)\s*>', re.S)
+COMPACTION_MARKERS = (
+    'produce the <state_snapshot> xml',
+    'do not call tools; tool execution is disabled for this request',
+    'first, reason in your <analysis> block. then, produce the <state_snapshot>',
+)
 
 
 def _coerce_param_value(raw_val: str, schema: dict[str, Any] | None) -> tuple[bool, Any]:
@@ -259,16 +266,20 @@ def parse_leaked_tool_call(
     tool_schemas: dict[str, dict[str, Any]],
     has_skill_split: bool,
 ) -> dict[str, Any] | None:
-    """Strictly parse a single `<tool_call>...</tool_call>` block into a normalized raw call dict.
+    """Strictly parse a single `<tool_call>...</tool_call>` or bare `<function=...>...</function>` block.
 
     Supports both valid and malformed (single-line / missing closing tags) Qwen XML
     as well as JSON-inside-<tool_call>. Returns None if the block does not match a
     real tool with valid required arguments so prose/examples pass through untouched.
     """
     m_inner = re.fullmatch(r'\s*<tool_call>\s*(.*?)\s*</tool_call>\s*', block, re.S)
-    if not m_inner:
-        return None
-    inner = m_inner.group(1).strip()
+    if m_inner:
+        inner = m_inner.group(1).strip()
+    else:
+        m_bare = re.fullmatch(r'\s*(<function=[A-Za-z0-9_.-]+\s*>.*?</function>)\s*', block, re.S)
+        if not m_bare:
+            return None
+        inner = m_bare.group(1).strip()
     if not inner:
         return None
 
@@ -378,12 +389,13 @@ def _partial_tag_suffix_len(text: str, tag: str) -> int:
 
 
 class LeakedToolCallFilter:
-    """Zero-latency streaming filter that recovers valid leaked `<tool_call>...</tool_call>` blocks.
+    """Zero-latency streaming filter that recovers valid leaked `<tool_call>...</tool_call>`
+    and bare `<function=...>...</function>` blocks.
 
-    - Streams plain text immediately unless `<tool_call>` (or its boundary prefix) appears.
+    - Streams plain text immediately unless `<tool_call>` or `<function=` (or boundary prefix) appears.
     - Tracks fenced code blocks (``` / ~~~) and inline backticks so documentation/code examples pass untouched.
     - Validates every block strictly against the request's tool schemas and `normalize_and_cap_calls()`.
-    - Flushes invalid/unclosed blocks verbatim so no user-facing text is ever lost.
+    - Recovers unclosed valid `<tool_call>`/`<function=` blocks at end-of-stream and drops broken known-tool XML tails.
     """
 
     def __init__(
@@ -400,10 +412,15 @@ class LeakedToolCallFilter:
         self.in_inline_code = False
         self.at_line_start = True
         self.line_prefix = ''
-        self.capturing = False
+        self.capturing: str | None = None  # 'tool_call' or 'function'
         self.capture_buf = ''
         self.tail_buf = ''
         self.pending_raw_calls: list[dict[str, Any]] = []
+
+    def _is_known_tool_name(self, name: str) -> bool:
+        if name in self.valid_names:
+            return True
+        return self.has_skill_split and name in ('query_skills', 'load_skill', 'run_skill_args')
 
     def _update_md_state(self, text: str) -> None:
         i = 0
@@ -443,7 +460,7 @@ class LeakedToolCallFilter:
         emit_parts: list[str] = []
 
         while data:
-            if self.capturing:
+            if self.capturing == 'tool_call':
                 self.capture_buf += data
                 data = ''
                 close_idx = self.capture_buf.find(TOOL_CALL_CLOSE)
@@ -452,7 +469,7 @@ class LeakedToolCallFilter:
                     block = self.capture_buf[:end_pos]
                     data = self.capture_buf[end_pos:]
                     self.capture_buf = ''
-                    self.capturing = False
+                    self.capturing = None
                     parsed = parse_leaked_tool_call(block, self.tool_schemas, self.has_skill_split)
                     if parsed is not None:
                         self.pending_raw_calls.append(parsed)
@@ -460,49 +477,98 @@ class LeakedToolCallFilter:
                         self._update_md_state(block)
                         emit_parts.append(block)
                     continue
-                # Instant bailout for plain prose mentioning <tool_call> without backticks
-                # (e.g., "When a model outputs <tool_call> without closing tags...").
                 after_open = self.capture_buf[len(TOOL_CALL_OPEN):].lstrip()
                 if after_open and not (
                     after_open.startswith('{')
-                    or after_open.startswith('<function=')
-                    or '<function='.startswith(after_open)
+                    or after_open.startswith(FUNC_OPEN_PREFIX)
+                    or FUNC_OPEN_PREFIX.startswith(after_open)
                 ):
                     flushed = self.capture_buf
                     self.capture_buf = ''
-                    self.capturing = False
+                    self.capturing = None
                     self._update_md_state(TOOL_CALL_OPEN)
                     emit_parts.append(TOOL_CALL_OPEN)
                     data = flushed[len(TOOL_CALL_OPEN):]
                     continue
-                # Safety cap: never buffer unbounded text if a model forgot </tool_call>
                 if len(self.capture_buf) > 65536:
                     flushed = self.capture_buf
                     self.capture_buf = ''
-                    self.capturing = False
+                    self.capturing = None
                     self._update_md_state(flushed)
                     emit_parts.append(flushed)
                 break
 
-            open_idx = data.find(TOOL_CALL_OPEN)
-            if open_idx != -1:
+            if self.capturing == 'function':
+                self.capture_buf += data
+                data = ''
+                # Validate header `<function=NAME>` as soon as `>` arrives
+                gt_idx = self.capture_buf.find('>')
+                if gt_idx != -1:
+                    fn_name = self.capture_buf[len(FUNC_OPEN_PREFIX):gt_idx].strip()
+                    if not fn_name or not self._is_known_tool_name(fn_name):
+                        flushed = self.capture_buf
+                        self.capture_buf = ''
+                        self.capturing = None
+                        self._update_md_state(FUNC_OPEN_PREFIX)
+                        emit_parts.append(FUNC_OPEN_PREFIX)
+                        data = flushed[len(FUNC_OPEN_PREFIX):]
+                        continue
+                elif len(self.capture_buf) > 128 or '\n' in self.capture_buf:
+                    flushed = self.capture_buf
+                    self.capture_buf = ''
+                    self.capturing = None
+                    self._update_md_state(FUNC_OPEN_PREFIX)
+                    emit_parts.append(FUNC_OPEN_PREFIX)
+                    data = flushed[len(FUNC_OPEN_PREFIX):]
+                    continue
+
+                close_idx = self.capture_buf.find(FUNC_CLOSE)
+                if close_idx != -1:
+                    end_pos = close_idx + len(FUNC_CLOSE)
+                    block = self.capture_buf[:end_pos]
+                    data = self.capture_buf[end_pos:]
+                    self.capture_buf = ''
+                    self.capturing = None
+                    parsed = parse_leaked_tool_call(block, self.tool_schemas, self.has_skill_split)
+                    if parsed is not None:
+                        self.pending_raw_calls.append(parsed)
+                    else:
+                        self._update_md_state(block)
+                        emit_parts.append(block)
+                    continue
+                if len(self.capture_buf) > 65536:
+                    flushed = self.capture_buf
+                    self.capture_buf = ''
+                    self.capturing = None
+                    self._update_md_state(flushed)
+                    emit_parts.append(flushed)
+                break
+
+            tc_idx = data.find(TOOL_CALL_OPEN)
+            fn_idx = data.find(FUNC_OPEN_PREFIX)
+            candidates = [(idx, kind) for idx, kind in ((tc_idx, 'tool_call'), (fn_idx, 'function')) if idx != -1]
+            if candidates:
+                open_idx, kind = min(candidates, key=lambda pair: pair[0])
+                tag = TOOL_CALL_OPEN if kind == 'tool_call' else FUNC_OPEN_PREFIX
                 before = data[:open_idx]
                 if before:
                     self._update_md_state(before)
                     emit_parts.append(before)
                 if self.in_fence is not None or self.in_inline_code:
-                    # Inside a code block or inline code: emit <tool_call> verbatim
-                    self._update_md_state(TOOL_CALL_OPEN)
-                    emit_parts.append(TOOL_CALL_OPEN)
-                    data = data[open_idx + len(TOOL_CALL_OPEN):]
+                    self._update_md_state(tag)
+                    emit_parts.append(tag)
+                    data = data[open_idx + len(tag):]
                     continue
-                self.capturing = True
-                self.capture_buf = TOOL_CALL_OPEN
-                data = data[open_idx + len(TOOL_CALL_OPEN):]
+                self.capturing = kind
+                self.capture_buf = tag
+                data = data[open_idx + len(tag):]
                 continue
 
-            # No full <tool_call> in `data`: hold only a possible partial prefix at chunk boundary
-            keep = _partial_tag_suffix_len(data, TOOL_CALL_OPEN)
+            # Hold only the longest possible partial tag prefix at chunk boundary
+            keep = max(
+                _partial_tag_suffix_len(data, TOOL_CALL_OPEN),
+                _partial_tag_suffix_len(data, FUNC_OPEN_PREFIX),
+            )
             if keep:
                 safe = data[:-keep]
                 self.tail_buf = data[-keep:]
@@ -519,9 +585,25 @@ class LeakedToolCallFilter:
         """Flush any unclosed buffer and return (remaining_text, deduplicated_recovered_tool_calls)."""
         rem_text = ''
         if self.capturing:
-            rem_text = self.capture_buf
+            buf = self.capture_buf
+            kind = self.capturing
             self.capture_buf = ''
-            self.capturing = False
+            self.capturing = None
+            # Try recovering an unclosed tool call ONLY when its inner structure finished cleanly
+            # (e.g., missing only `</tool_call>` after `</function>` or `}`), never mid-parameter truncations.
+            stripped_buf = buf.rstrip()
+            parsed = None
+            if kind == 'tool_call' and (stripped_buf.endswith(FUNC_CLOSE) or stripped_buf.endswith('}')):
+                parsed = parse_leaked_tool_call(buf + TOOL_CALL_CLOSE, self.tool_schemas, self.has_skill_split)
+            elif kind == 'function' and (stripped_buf.endswith('</parameter>') or ('<parameter=' not in buf and stripped_buf.endswith('>'))):
+                parsed = parse_leaked_tool_call(buf + FUNC_CLOSE, self.tool_schemas, self.has_skill_split)
+            if parsed is not None:
+                self.pending_raw_calls.append(parsed)
+            else:
+                # Drop obvious truncated known-tool XML leak tails instead of leaking raw markup to the UI
+                m_known = re.match(r'^\s*(?:<tool_call>\s*)?<function=([A-Za-z0-9_.-]+)\s*>', buf, re.S)
+                if not (m_known and self._is_known_tool_name(m_known.group(1)) and ('<parameter=' in buf or kind == 'tool_call')):
+                    rem_text = buf
         if self.tail_buf:
             rem_text += self.tail_buf
             self.tail_buf = ''
@@ -571,23 +653,83 @@ STRICT_ADDENDUM = (
     '- Emit at most 1 shell command per turn. Never run veil-browser.cmd enable/disable/test, brave://, chrome://, file://, javascript:, agent-browser.exe, or --cdp (use mode="chat" to refuse).\n'
     '- You may batch up to 4 independent read_file/write_file calls together on distinct paths.\n'
     '- Do NOT re-invoke a skill that is already loaded earlier in this conversation.\n'
-    '- "status" (mode="tools" only, after "calls"): 1 brief, grounded plain sentence on what you found or are doing next when helpful during multi-step work; use "" when routine or self-explanatory.'
+    '- "status" (mode="tools" only, after "calls"): 1 short plain-language sentence (under 180 chars) summarizing what you found or are doing next when helpful during multi-step work, or "" when routine. Plain prose ONLY — NEVER include <tool_call>, <function=...>, XML, JSON, code blocks, or raw tool/parameter invocations in "status".'
 )
 EXPLICIT_SKILL_ARGS_RE = re.compile(r'(?:^|\s)/[a-z][a-z0-9_-]{2,}|\bargs?\b|\barguments?\b|\bpassing\b|--[a-z]', re.I)
 
 
-def _sanitize_status_note(raw: Any, messages: list[dict[str, Any]]) -> str:
-    """Sanitize and clip an optional `mode="tools"` progress status line."""
+def _is_compaction_request(payload: dict[str, Any]) -> bool:
+    """Detect Qwen Code auto-compaction (`chat-compression`) requests.
+
+    Both cache-sharing (`tools` kept for KV prefix reuse, `max_tokens=20000`) and
+    cold compression requests instruct the model not to call tools and to produce
+    `<state_snapshot>` XML. They must bypass `anyOf` wrapping and keep thinking OFF.
+    """
+    msgs = payload.get('messages')
+    if not isinstance(msgs, list) or not msgs:
+        return False
+    latest = _latest_user_text(msgs).lower()
+    if not latest:
+        return False
+    if any(marker in latest for marker in COMPACTION_MARKERS):
+        return True
+    raw_max = payload.get('max_completion_tokens')
+    if raw_max is None:
+        raw_max = payload.get('max_tokens')
+    if raw_max == 20000 and '<state_snapshot>' in latest:
+        return True
+    return False
+
+
+def _strip_schema_max_length(node: Any) -> Any:
+    if isinstance(node, list):
+        return [_strip_schema_max_length(x) for x in node]
+    if not isinstance(node, dict):
+        return node
+    return {k: _strip_schema_max_length(v) for k, v in node.items() if k != 'maxLength'}
+
+
+def _sanitize_status_note(
+    raw: Any,
+    messages: list[dict[str, Any]],
+    valid_names: set[str] | None = None,
+) -> str:
+    """Sanitize and clip an optional `mode="tools"` progress status line, stripping any leaked tool markup."""
     if not isinstance(raw, str):
         return ''
-    s = re.sub(r'<think>.*?</think>', ' ', raw, flags=re.S | re.I)
+    s = raw
+    # 1. Strip complete XML/code blocks first
+    s = re.sub(r'<think>.*?</think>', ' ', s, flags=re.S | re.I)
     s = re.sub(r'<tool_call>.*?</tool_call>', ' ', s, flags=re.S | re.I)
-    s = re.sub(r'</?(?:think|tool_call|function|parameter)[^>]*>', ' ', s, flags=re.S | re.I)
+    s = re.sub(r'<function=[^>]*>.*?</function>', ' ', s, flags=re.S | re.I)
+    s = re.sub(r'<parameter=[^>]*>.*?</parameter>', ' ', s, flags=re.S | re.I)
+    s = re.sub(r'<invoke\b[^>]*>.*?</invoke>', ' ', s, flags=re.S | re.I)
+    s = re.sub(r'<arg_key>.*?</arg_key>', ' ', s, flags=re.S | re.I)
+    s = re.sub(r'<arg_value>.*?</arg_value>', ' ', s, flags=re.S | re.I)
+    s = re.sub(r'```[\s\S]*?```|~~~[\s\S]*?~~~', ' ', s)
+    # 2. Cut unclosed XML tool/think/code tails so raw parameters never leak into prose
+    s = re.sub(r'<(?:tool_call|function=|parameter=|invoke\b|arg_key|arg_value|think\b)[\s\S]*$', ' ', s, flags=re.I)
+    s = re.sub(r'(?:```|~~~)[\s\S]*$', ' ', s)
+    s = re.sub(r'</?(?:think|tool_call|function|parameter|invoke|arg_key|arg_value)[^>]*>', ' ', s, flags=re.I)
+    # 3. Cut leaked JSON tool/mode objects
+    s = re.sub(r'\{\s*"(?:tool|name|mode|calls|arguments)"\s*:[\s\S]*$', ' ', s)
+    # 4. Cut leaked function-call invocations for known tools (e.g. read_file(file_path=...), tool_call(...))
+    call_names = {'tool_call', 'load_skill', 'query_skills', 'run_skill_args'}
+    if valid_names:
+        call_names.update(n for n in valid_names if isinstance(n, str) and n)
+    escaped_names = '|'.join(re.escape(n) for n in sorted(call_names, key=len, reverse=True))
+    if escaped_names:
+        s = re.sub(rf'\b(?:{escaped_names})\s*\([^\n]*$', ' ', s)
     s = ' '.join(s.split()).strip()
+    s = s.rstrip(' :;-')
     if not s:
         return ''
+    # Reject raw JSON fragments, bare XML, or monologue self-talk
+    if s.startswith('{') or s.startswith('[') or s.startswith('<'):
+        return ''
     if re.match(
-        r'^(?:the\s+user\s+(?:is\s+asking|asks|wants)|okay,\s+the\s+user|no\s+tools?\s+needed\b|i\s+should\s+(?:respond|reply|answer)\b)',
+        r'^(?:the\s+user\s+(?:is\s+asking|asks|wants)|okay,\s+the\s+user|no\s+tools?\s+needed\b|'
+        r'i\s+should\s+(?:respond|reply|answer|call)\b|wait,\s+|let\s+me\s+think\b|calling\s+tool\b)',
         s,
         re.I,
     ):
@@ -1018,7 +1160,7 @@ def build_anyof_schema(
     tools_props: dict[str, Any] = {'mode': {'const': 'tools'}, 'calls': arr_schema}
     tools_req: list[str] = ['mode', 'calls']
     if allow_status and not require_call:
-        tools_props['status'] = {'type': 'string'}
+        tools_props['status'] = {'type': 'string', 'maxLength': 240}
         tools_req.append('status')
     tools_branch = {
         'type': 'object',
@@ -2044,6 +2186,14 @@ def make_handler(state: StrictProxyState):
                 if isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool) and int(raw_max) > 0
                 else 0
             )
+            # Bypass `anyOf` for Qwen Code auto-compaction (`chat-compression`) requests:
+            # keep `tools` intact for KV-cache sharing, force thinking OFF, and omit `\n` prefill
+            # so `<analysis>` + `<state_snapshot>` XML streams cleanly and fast.
+            if _is_compaction_request(payload):
+                state.inc('passthrough')
+                comp_body = json.dumps(_strip_thinking_controls_for_nothink(payload), ensure_ascii=False).encode('utf8')
+                return self._forward_raw('POST', self.path, comp_body, fwd_headers, is_stream, alt_body=raw)
+
             if (
                 not state.is_enabled()
                 or not isinstance(tools, list)
@@ -2073,6 +2223,15 @@ def make_handler(state: StrictProxyState):
 
             # Strict `anyOf` decision call on EVERY action turn
             messages = list(payload.get('messages') or [])
+            # Defensively strip any trailing 1-token assistant newline prefill before `response_format: json_schema`
+            if (
+                messages
+                and isinstance(messages[-1], dict)
+                and str(messages[-1].get('role') or '').lower() == 'assistant'
+                and not messages[-1].get('tool_calls')
+                and messages[-1].get('content') == '\n'
+            ):
+                messages = messages[:-1]
             # Instant pre-gate for explicit forbidden browser management requests (when shell/browser tools are present)
             latest_u = _latest_user_text(messages)
             has_browser_or_shell = any(
@@ -2203,7 +2362,7 @@ def make_handler(state: StrictProxyState):
             try:
                 up_anyof, resp_anyof = _open_anyof(anyof_payload)
                 st_anyof = getattr(resp_anyof, 'status', getattr(resp_anyof, 'code', 200))
-                if st_anyof in (400, 422) and 'chat_template_kwargs' in anyof_payload:
+                if st_anyof in (400, 422):
                     if up_anyof is not None:
                         up_anyof.close()
                     else:
@@ -2212,8 +2371,18 @@ def make_handler(state: StrictProxyState):
                         except Exception:
                             pass
                     retry_payload = {k: v for k, v in anyof_payload.items() if k != 'chat_template_kwargs'}
-                    up_anyof, resp_anyof = _open_anyof(retry_payload)
-                    st_anyof = getattr(resp_anyof, 'status', getattr(resp_anyof, 'code', 200))
+                    rf = retry_payload.get('response_format')
+                    if isinstance(rf, dict) and isinstance(rf.get('json_schema'), dict) and 'schema' in rf['json_schema']:
+                        retry_payload['response_format'] = {
+                            **rf,
+                            'json_schema': {
+                                **rf['json_schema'],
+                                'schema': _strip_schema_max_length(rf['json_schema']['schema']),
+                            },
+                        }
+                    if retry_payload != anyof_payload:
+                        up_anyof, resp_anyof = _open_anyof(retry_payload)
+                        st_anyof = getattr(resp_anyof, 'status', getattr(resp_anyof, 'code', 200))
                 if st_anyof >= 400:
                     if up_anyof is not None:
                         up_anyof.close()
@@ -2247,6 +2416,9 @@ def make_handler(state: StrictProxyState):
                 role_sent = False
                 content_parts: list[str] = []
                 reasoning_parts: list[str] = []
+                content_chars = 0
+                anyof_json_cap = 65536 if has_writer else 16384
+                anyof_json_overflow = False
                 try:
                     for raw_line in resp_anyof:
                         stripped = raw_line.decode('utf8', errors='replace').strip()
@@ -2296,6 +2468,10 @@ def make_handler(state: StrictProxyState):
                             c_piece = delta.get('content')
                             if isinstance(c_piece, str) and c_piece:
                                 content_parts.append(c_piece)
+                                content_chars += len(c_piece)
+                                if content_chars > anyof_json_cap:
+                                    anyof_json_overflow = True
+                                    break
                 except _ClientDisconnected:
                     state.inc('client_aborts')
                     self.close_connection = True
@@ -2335,6 +2511,8 @@ def make_handler(state: StrictProxyState):
                             pass
                 streamed_reasoning = ''.join(reasoning_parts)
                 content = ''.join(content_parts)
+                if anyof_json_overflow:
+                    finish_reason = 'length'
             else:
                 try:
                     rjson = json.load(resp_anyof)
@@ -2460,7 +2638,7 @@ def make_handler(state: StrictProxyState):
 
             status_note = ''
             if allow_status and tool_calls and parsed.get('mode') == 'tools' and isinstance(parsed.get('status'), str):
-                status_note = _sanitize_status_note(parsed.get('status'), messages)
+                status_note = _sanitize_status_note(parsed.get('status'), messages, valid_names)
 
             if tool_calls:
                 state.inc('anyof_calls')

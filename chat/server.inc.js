@@ -6,10 +6,65 @@ const qtcSaving=new Set(),qtcSaved=new Map();
    in Personalized mode, and strict non-persistence / ~/.qwen write protection. */
 const temporarySessions = new Map();
 const pendingTemporaryActions = new Map();
+const pendingSessionOverrides = new Map();
 const qtcRelaySessions = new Map();
 let qtcRelayServer = null;
 let qtcRelayPort = 0;
 let qtcRelayPromise = null;
+const setPendingOverride = (sessionId, patch) => {
+ if (typeof sessionId !== 'string' || !sessionId) return;
+ const now = Date.now();
+ for (const [k, v] of pendingSessionOverrides) {
+  if (now - v.ts > 120000) pendingSessionOverrides.delete(k);
+ }
+ const prev = pendingSessionOverrides.get(sessionId) || {};
+ pendingSessionOverrides.set(sessionId, { ...prev, ...patch, ts: now });
+};
+const qtcLatestUserText = (messages) => {
+ if (!Array.isArray(messages)) return '';
+ for (let i = messages.length - 1; i >= 0; i--) {
+  const m = messages[i];
+  if (!m || m.role !== 'user') continue;
+  if (typeof m.content === 'string') return m.content;
+  if (Array.isArray(m.content)) {
+   return m.content.map((p) => (p && p.type === 'text' && typeof p.text === 'string' ? p.text : '')).join('\n');
+  }
+  return '';
+ }
+ return '';
+};
+const isQtcCompactionReq = (obj) => {
+ const txt = qtcLatestUserText(obj?.messages).toLowerCase();
+ if (!txt) return false;
+ if (
+  txt.includes('produce the <state_snapshot> xml')
+  || txt.includes('do not call tools; tool execution is disabled for this request')
+  || txt.includes('first, reason in your <analysis> block. then, produce the <state_snapshot>')
+ ) return true;
+ const maxT = obj?.max_completion_tokens ?? obj?.max_tokens;
+ return maxT === 20000 && txt.includes('<state_snapshot>');
+};
+const isQtcExplicitNoThink = (obj) => {
+ if (!obj || typeof obj !== 'object') return false;
+ const tkw = (obj.chat_template_kwargs && typeof obj.chat_template_kwargs === 'object' && !Array.isArray(obj.chat_template_kwargs))
+  ? obj.chat_template_kwargs : null;
+ const rObj = (obj.reasoning && typeof obj.reasoning === 'object') ? obj.reasoning : null;
+ const tObj = (obj.thinking && typeof obj.thinking === 'object') ? obj.thinking : null;
+ const effStr = typeof obj.reasoning_effort === 'string' ? obj.reasoning_effort.trim().toLowerCase() : '';
+ const tType = typeof tObj?.type === 'string' ? tObj.type.trim().toLowerCase() : '';
+ return (
+  obj.enable_thinking === false
+  || obj.reasoning === false
+  || obj.thinking === false
+  || rObj?.enabled === false
+  || tType === 'disabled' || tType === 'off' || tType === 'none'
+  || tkw?.enable_thinking === false
+  || tkw?.thinking === false
+  || effStr === 'none' || effStr === 'off' || effStr === 'minimal' || effStr === 'disabled'
+  || obj.reasoning_budget === 0
+  || obj.thinking_budget === 0
+ );
+};
 const ensureQtcEffortRelay = async () => {
  if (qtcRelayServer && qtcRelayPort > 0) return qtcRelayPort;
  if (qtcRelayPromise) return qtcRelayPromise;
@@ -48,13 +103,31 @@ const ensureQtcEffortRelay = async () => {
    req.on('end', () => {
     if (tooBig) return;
     let bodyBuf = chunks.length ? Buffer.concat(chunks) : null;
+    let isCompaction = false;
     const isChat = req.method === 'POST' && /\/chat\/completions(?:\?|$)/.test(u.pathname);
     if (isChat && bodyBuf && bodyBuf.length) {
      try {
       const obj = JSON.parse(bodyBuf.toString('utf8'));
       if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+       isCompaction = isQtcCompactionReq(obj);
+       const explicitNoThink = isQtcExplicitNoThink(obj);
        const eff = entry.getEffort();
-       if (eff === 'off') {
+       if (isCompaction) {
+        // Auto-compaction (`chat-compression`): keep thinking OFF and do NOT inject `\n` prefill
+        // so `<analysis>` + `<state_snapshot>` completes quickly without silent xhigh thinking.
+        delete obj.reasoning_effort;
+        delete obj.reasoning;
+        delete obj.thinking;
+        delete obj.reasoning_budget;
+        delete obj.thinking_budget;
+        obj.enable_thinking = false;
+        const tkw = (obj.chat_template_kwargs && typeof obj.chat_template_kwargs === 'object' && !Array.isArray(obj.chat_template_kwargs))
+         ? { ...obj.chat_template_kwargs } : {};
+        delete tkw.reasoning_effort;
+        delete tkw.thinking;
+        tkw.enable_thinking = false;
+        obj.chat_template_kwargs = tkw;
+       } else if (eff === 'off') {
         delete obj.reasoning_effort;
         delete obj.reasoning;
         delete obj.thinking;
@@ -69,6 +142,7 @@ const ensureQtcEffortRelay = async () => {
         obj.chat_template_kwargs = tkw;
         if (
          entry.isBasalt && !entry.usesStrictProxy
+         && !explicitNoThink
          && obj.response_format == null
          && obj.tool_choice !== 'required'
          && !(obj.tool_choice && typeof obj.tool_choice === 'object')
@@ -78,7 +152,8 @@ const ensureQtcEffortRelay = async () => {
          obj.messages = [...obj.messages, { role: 'assistant', content: '\n' }];
         }
        } else if (eff === 'low' || eff === 'high' || eff === 'xhigh') {
-        const isMainTurn = obj.stream === true || (Array.isArray(obj.tools) && obj.tools.length > 0);
+        // Never override side-queries that explicitly opted out of thinking (e.g., classifier stage1, compaction).
+        const isMainTurn = !explicitNoThink && (obj.stream === true || (Array.isArray(obj.tools) && obj.tools.length > 0));
         if (isMainTurn) {
          delete obj.enable_thinking;
          delete obj.reasoning;
@@ -99,6 +174,15 @@ const ensureQtcEffortRelay = async () => {
        bodyBuf = Buffer.from(JSON.stringify(obj), 'utf8');
       }
      } catch {}
+    }
+    let clearedHint = false;
+    const clearCompactionHint = () => {
+     if (!isCompaction || clearedHint) return;
+     clearedHint = true;
+     try { entry.onStatusHint?.(''); } catch {}
+    };
+    if (isCompaction) {
+     try { entry.onStatusHint?.('Compacting conversation context…'); } catch {}
     }
     const headers = {};
     for (const [k, v] of Object.entries(req.headers)) {
@@ -121,14 +205,18 @@ const ensureQtcEffortRelay = async () => {
      delete resHeaders['transfer-encoding'];
      delete resHeaders.connection;
      res.writeHead(upRes.statusCode || 502, resHeaders);
+     upRes.once('end', clearCompactionHint);
+     upRes.once('close', clearCompactionHint);
+     upRes.once('error', clearCompactionHint);
      upRes.pipe(res);
     });
     upReq.on('error', () => {
+     clearCompactionHint();
      if (!res.headersSent) { res.statusCode = 502; res.end('Upstream error'); }
      else res.destroy();
     });
-    req.on('aborted', () => upReq.destroy());
-    res.on('close', () => { if (!res.writableEnded) upReq.destroy(); });
+    req.on('aborted', () => { clearCompactionHint(); upReq.destroy(); });
+    res.on('close', () => { clearCompactionHint(); if (!res.writableEnded) upReq.destroy(); });
     if (bodyBuf) upReq.end(bodyBuf);
     else upReq.end();
    });
@@ -210,6 +298,7 @@ const QTC_EFFORTS = ['off', 'low', 'high', 'xhigh'];
 const QTC_ALLOWED_IMG_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 
 const destroyTemporarySession = async (sessionId) => {
+ pendingSessionOverrides.delete(sessionId);
  const s = temporarySessions.get(sessionId);
  if (!s) return;
  temporarySessions.delete(sessionId);
@@ -512,7 +601,10 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
   const mode = String(body.setApprovalMode);
   if (!QTC_MODES.includes(mode)) return fail(400, 'Unsupported approval mode.');
   const s = typeof body.sessionId === 'string' ? temporarySessions.get(body.sessionId) : null;
-  if (!s) return res.json({ ok: true, mode, live: false });
+  if (!s) {
+   if (typeof body.sessionId === 'string' && body.sessionId) setPendingOverride(body.sessionId, { approvalMode: mode });
+   return res.json({ ok: true, mode, live: false });
+  }
   s.approvalMode = mode;
   s.send({ type: 'control_request', request_id: 'mode-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7), request: { subtype: 'set_permission_mode', mode } });
   if (s.activeTurn) s.activeTurn.emit({ modeChanged: { mode } });
@@ -542,12 +634,24 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
  // 3. Live model or effort change (works idle or mid-generation, including Thinking ON <-> OFF without restart)
  if (body.setModel !== undefined || body.setEffort !== undefined) {
   const s = typeof body.sessionId === 'string' ? temporarySessions.get(body.sessionId) : null;
-  if (!s) return res.json({ ok: true, live: false });
+  if (!s) {
+   if (typeof body.sessionId === 'string' && body.sessionId) {
+    const patch = {};
+    if (typeof body.setModel === 'string' && body.setModel) patch.model = body.setModel;
+    if (typeof body.setEffort === 'string' && QTC_EFFORTS.includes(body.setEffort)) patch.effort = body.setEffort;
+    if (Object.keys(patch).length) setPendingOverride(body.sessionId, patch);
+   }
+   return res.json({ ok: true, live: false });
+  }
   if (typeof body.setModel === 'string' && body.setModel) {
    s.model = body.setModel;
    if (s.relayToken && s.providerBaseUrls?.has(body.setModel)) {
     const rEntry = qtcRelaySessions.get(s.relayToken);
-    if (rEntry) rEntry.targetBaseUrl = s.providerBaseUrls.get(body.setModel);
+    if (rEntry) {
+     const nextUrl = s.providerBaseUrls.get(body.setModel);
+     rEntry.targetBaseUrl = nextUrl;
+     rEntry.usesStrictProxy = /:18083(?:\/|$)/.test(String(nextUrl || '')) || process.env.VEIL_STRICT === '1';
+    }
    }
    s.send({ type: 'control_request', request_id: 'model-' + Date.now(), request: { subtype: 'set_model', model: body.setModel } });
   }
@@ -1110,6 +1214,8 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
 
   // Direct chat-only path when user explicitly picks "No tools" and no CLI session is needed
   if (selectedSkill === '_none') {
+   const existingForNone = temporarySessions.get(sessionId);
+   if (existingForNone) existingForNone.needsRestart = true;
    const mem = await readMemoriesSafe();
    const history = Array.isArray(body.history) ? body.history.slice(-40) : [];
    let sys = 'You are Qwen. This is a temporary chat with tools disabled. Do not store information or ask to save it. Reply directly.';
@@ -1385,12 +1491,16 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     providerBaseUrls.set(p.id, p.baseUrl || (basaltCfg.upstreamOrigin + '/v1'));
    }
    const realTargetBaseUrl = providerBaseUrls.get(activeModel) || (basaltCfg.upstreamOrigin + '/v1');
-   const usesStrictProxy = /:18083(?:\/|$)/.test(String(realTargetBaseUrl || ''));
+   const usesStrictProxy = /:18083(?:\/|$)/.test(String(realTargetBaseUrl || '')) || process.env.VEIL_STRICT === '1';
+   const pendInit = pendingSessionOverrides.get(sessionId);
+   const startEffort = (pendInit?.effort && QTC_EFFORTS.includes(pendInit.effort)) ? pendInit.effort : effort;
+   const startApproval = (pendInit?.approvalMode && QTC_MODES.includes(pendInit.approvalMode)) ? pendInit.approvalMode : approval;
    const relayEntry = {
     targetBaseUrl: realTargetBaseUrl,
     isBasalt: Boolean(health.isBasalt),
     usesStrictProxy,
-    getEffort: () => (session ? session.effort : effort),
+    getEffort: () => (session ? session.effort : (pendingSessionOverrides.get(sessionId)?.effort ?? startEffort)),
+    onStatusHint: (msg) => { if (session?.activeTurn) session.activeTurn.emit({ statusHint: msg }); },
    };
    qtcRelaySessions.set(relayToken, relayEntry);
 
@@ -1416,9 +1526,11 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
    // Disable all memory tools (avoiding 0.31.1 background memory agents and legacy search_memory denials);
    // in Personalized mode, saved memories are mirrored read-only into dot/memories for on-demand grep_search/read_file.
    const blockedTools = QTC_ALL_MEMORY_TOOLS;
-   const realQwenGlob = pathQ.join(userQ, '.qwen').replace(/\\/g, '/') + '/**';
+   const realQwenPosix = pathQ.join(userQ, '.qwen').replace(/\\/g, '/').replace(/^\/+/, '');
+   const realQwenGlob = `//${realQwenPosix}/**`;
+   const realMemoriesPosix = pathQ.join(userQ, '.qwen', 'memories').replace(/\\/g, '/').replace(/^\/+/, '');
    const volatileMemPosix = pathQ.join(dot, 'memories').replace(/\\/g, '/');
-   const volatileMemGlob = volatileMemPosix + '/**';
+   const volatileMemGlob = `//${volatileMemPosix.replace(/^\/+/, '')}/**`;
    const denyRules = [
     ...blockedTools,
     `write_file(${realQwenGlob})`,
@@ -1430,6 +1542,13 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     `write_file(**/QWEN.local.md)`,
     `edit(**/QWEN.local.md)`,
    ];
+   if (!personalized) {
+    // Enforce Unpersonalized isolation at CLI permission-rule layer (blocks read_file/grep_search/glob/list_directory even in yolo mode).
+    denyRules.push(
+     `read_file(//${realMemoriesPosix}/**)`,
+     `read_file(//${realMemoriesPosix})`,
+    );
+   }
 
    const activeBaseUrl = relayBaseUrl;
    const settings = {
@@ -1452,7 +1571,9 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     model: {
      name: activeModel,
      baseUrl: activeBaseUrl,
-     reasoningEffort: effort === 'off' ? 'none' : effort,
+     // Never initialize cli-entry with 'none' (which locks cfg.reasoning=false and blocks future set_effort);
+     // the per-session loopback relay enforces Thinking Off vs Low/High/Xhigh live on every request.
+     reasoningEffort: startEffort === 'off' ? 'xhigh' : startEffort,
     },
     permissions: {
      deny: denyRules,
@@ -1507,7 +1628,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     '--auth-type', 'openai',
     '--openai-base-url', activeBaseUrl,
     '--model', activeModel,
-    '--approval-mode', approval,
+    '--approval-mode', startApproval,
     '--chat-recording=false',
     '--input-format', 'stream-json',
     '--output-format', 'stream-json',
@@ -1530,6 +1651,17 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     lastStderr = (lastStderr + clean).slice(-1200);
    });
 
+   const pendNow = pendingSessionOverrides.get(sessionId);
+   pendingSessionOverrides.delete(sessionId);
+   const initEff = (pendNow?.effort && QTC_EFFORTS.includes(pendNow.effort)) ? pendNow.effort : startEffort;
+   const initApp = (pendNow?.approvalMode && QTC_MODES.includes(pendNow.approvalMode)) ? pendNow.approvalMode : startApproval;
+   const initModel = (pendNow?.model && supportedModels.includes(pendNow.model)) ? pendNow.model : activeModel;
+   if (initModel !== activeModel && providerBaseUrls.has(initModel)) {
+    const nextUrl = providerBaseUrls.get(initModel);
+    relayEntry.targetBaseUrl = nextUrl;
+    relayEntry.usesStrictProxy = /:18083(?:\/|$)/.test(String(nextUrl || '')) || process.env.VEIL_STRICT === '1';
+   }
+
    session = {
     id: sessionId,
     dir,
@@ -1542,11 +1674,11 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     providerBaseUrls,
     personalized,
     notesCount: memCopy.count,
-    model: activeModel,
-    effort,
-    turnEffort: effort,
+    model: initModel,
+    effort: initEff,
+    turnEffort: initEff,
     inThinkingBlock: false,
-    approvalMode: approval,
+    approvalMode: initApp,
     needsRestart: false,
     runnerBusy: false,
     drainingInterrupt: false,
@@ -1599,6 +1731,15 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     request_id: 'init',
     request: { subtype: 'initialize', timeout: { canUseTool: 600000 } },
    });
+   if (initApp !== startApproval) {
+    session.send({ type: 'control_request', request_id: 'mode-init-' + Date.now(), request: { subtype: 'set_permission_mode', mode: initApp } });
+   }
+   if (initModel !== activeModel) {
+    session.send({ type: 'control_request', request_id: 'model-init-' + Date.now(), request: { subtype: 'set_model', model: initModel } });
+   }
+   if (initEff !== 'off' && initEff !== (startEffort === 'off' ? 'xhigh' : startEffort)) {
+    session.send({ type: 'control_request', request_id: 'effort-init-' + Date.now(), request: { subtype: 'set_effort', effort: initEff } });
+   }
 
    // Single long-lived stdout reader forwarding events to whichever turn is currently active.
    const rl = linesMod.createInterface({ input: runner.stdout, crlfDelay: Infinity });
@@ -1947,7 +2088,11 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     session.model = activeModel;
     if (session.relayToken && session.providerBaseUrls?.has(activeModel)) {
      const rEntry = qtcRelaySessions.get(session.relayToken);
-     if (rEntry) rEntry.targetBaseUrl = session.providerBaseUrls.get(activeModel);
+     if (rEntry) {
+      const nextUrl = session.providerBaseUrls.get(activeModel);
+      rEntry.targetBaseUrl = nextUrl;
+      rEntry.usesStrictProxy = /:18083(?:\/|$)/.test(String(nextUrl || '')) || process.env.VEIL_STRICT === '1';
+     }
     }
     session.send({ type: 'control_request', request_id: 'model-' + Date.now(), request: { subtype: 'set_model', model: activeModel } });
    }
@@ -2026,7 +2171,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
   if (atRefs.length) {
    promptText = atRefs.join(' ') + '\n' + (promptText.trim() || 'Inspect the attached file(s).');
   }
-  session.turnEffort = effort;
+  session.turnEffort = session.effort;
 
   res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store, no-transform');
