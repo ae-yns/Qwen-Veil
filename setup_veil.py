@@ -1777,6 +1777,9 @@ def build(
             for mid in final_models
         ]
         has_omni_ffmpeg = bool(shutil.which('ffmpeg') and shutil.which('ffprobe'))
+        auto_hints = ['Loading installed skills via the skill tool (read-only SKILL.md lookup).']
+        if browser:
+            auto_hints.append('Running Veil isolated Brave wrapper (veil-browser.cmd or Browser/browser.py) for HTTPS browsing actions; never enable/disable/test.')
         config(
             root / 'Basalt-Ada/settings.json',
             {
@@ -1789,6 +1792,12 @@ def build(
                 'privacy': dict(usageStatisticsEnabled=False),
                 'general': dict(enableAutoUpdate=False),
                 'tools': dict(approvalMode='default'),
+                'permissions': dict(
+                    autoMode=dict(
+                        classifier=dict(timeouts=dict(stage1Ms=30000, stage2Ms=60000)),
+                        hints=dict(allow=auto_hints),
+                    )
+                ),
                 'omni': dict(enabled=has_omni_ffmpeg),
             },
         )

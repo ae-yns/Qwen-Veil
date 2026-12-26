@@ -408,17 +408,30 @@ function showLocalTemporaryChat() {
 #qtc-window .qtc-btn-secondary:hover{background:var(--accent)}
 #qtc-window .qtc-kbd{font-size:11px;opacity:.65;padding:0 4px;border-radius:4px;border:1px solid currentColor}
 #qtc-window .qtc-q-block{margin:8px 0 12px}
-#qtc-window .qtc-q-hdr{display:inline-block;font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:color-mix(in srgb,var(--chat-editor-accent-color,#4a9eff) 16%,transparent);color:var(--agent-blue-300,#93c5fd);margin-bottom:5px}
-#qtc-window .qtc-q-text{font-size:13.5px;font-weight:550;color:var(--foreground);margin-bottom:8px;line-height:1.45}
+#qtc-window .qtc-q-top-right{margin-left:auto;display:inline-flex;align-items:center;gap:8px}
+#qtc-window .qtc-q-tabs{display:inline-flex;align-items:center;gap:4px}
+#qtc-window .qtc-q-tab{width:18px;height:4px;padding:0;border:none;border-radius:999px;background:var(--secondary);cursor:pointer;transition:background .15s,width .15s}
+#qtc-window .qtc-q-tab[data-answered="true"]{background:color-mix(in srgb,var(--chat-editor-accent-color,#4a9eff) 48%,var(--secondary))}
+#qtc-window .qtc-q-tab[data-active="true"]{width:24px;background:var(--chat-editor-accent-color,#4a9eff)}
+#qtc-window .qtc-q-collapse{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 6px;border:none;border-radius:6px;background:transparent;color:var(--muted-foreground);font:500 11.5px var(--font-sans,system-ui,sans-serif);cursor:pointer}
+#qtc-window .qtc-q-collapse:hover{color:var(--foreground);background:var(--accent)}
+#qtc-window .qtc-q-hdr{display:inline-block;font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:color-mix(in srgb,var(--chat-editor-accent-color,#4a9eff) 16%,transparent);color:var(--agent-blue-300,#93c5fd);margin-bottom:6px}
+#qtc-window .qtc-q-text{font-size:14px;font-weight:550;color:var(--foreground);margin-bottom:4px;line-height:1.45}
+#qtc-window .qtc-q-sub{font-size:12px;color:var(--muted-foreground);margin-bottom:10px}
 #qtc-window .qtc-q-opts{display:flex;flex-direction:column;gap:5px}
-#qtc-window .qtc-q-opt{display:flex;align-items:flex-start;gap:9px;width:100%;text-align:left;padding:8px 11px;border-radius:8px;border:1px solid var(--border);background:var(--secondary);color:var(--foreground);cursor:pointer;font:400 13px/1.35 var(--font-sans,system-ui,sans-serif);transition:border-color .12s,background .12s}
+#qtc-window .qtc-q-opt{display:flex;align-items:flex-start;gap:10px;width:100%;text-align:left;padding:8px 11px;border-radius:9px;border:1px solid var(--border);background:var(--secondary);color:var(--foreground);cursor:pointer;font:400 13px/1.38 var(--font-sans,system-ui,sans-serif);transition:border-color .12s,background .12s}
 #qtc-window .qtc-q-opt:hover{background:color-mix(in oklab,var(--accent),var(--foreground) 4%)}
 #qtc-window .qtc-q-opt[data-selected="true"]{border-color:var(--chat-editor-accent-color,#4a9eff);background:color-mix(in srgb,var(--chat-editor-accent-color,#4a9eff) 14%,var(--secondary))}
-#qtc-window .qtc-q-mark{width:15px;height:15px;margin-top:2px;flex-shrink:0;border-radius:999px;border:1.5px solid var(--muted-foreground);display:inline-flex;align-items:center;justify-content:center}
-#qtc-window .qtc-q-opt[data-multi="true"] .qtc-q-mark{border-radius:4px}
-#qtc-window .qtc-q-opt[data-selected="true"] .qtc-q-mark{border-color:var(--chat-editor-accent-color,#4a9eff);background:var(--chat-editor-accent-color,#4a9eff);color:#fff}
-#qtc-window .qtc-q-other{width:100%;margin-top:6px;height:34px;padding:0 10px;border-radius:8px;border:1px solid var(--border);background:var(--secondary);color:var(--foreground);font:400 13px var(--font-sans,system-ui,sans-serif);outline:none}
+#qtc-window .qtc-q-num{width:20px;height:20px;margin-top:1px;flex-shrink:0;border-radius:999px;background:color-mix(in srgb,var(--foreground) 10%,transparent);color:var(--muted-foreground);font-size:11.5px;font-weight:600;display:inline-flex;align-items:center;justify-content:center}
+#qtc-window .qtc-q-opt[data-multi="true"] .qtc-q-num{border-radius:5px}
+#qtc-window .qtc-q-opt[data-selected="true"] .qtc-q-num{background:var(--chat-editor-accent-color,#4a9eff);color:#fff}
+#qtc-window .qtc-q-label-row{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px}
+#qtc-window .qtc-q-rec{font-size:11px;font-weight:550;padding:1px 6px;border-radius:999px;background:color-mix(in srgb,var(--chat-editor-accent-color,#4a9eff) 18%,transparent);color:var(--agent-blue-300,#93c5fd)}
+#qtc-window .qtc-q-other{width:100%;margin-top:7px;height:35px;padding:0 11px;border-radius:8px;border:1px solid var(--border);background:var(--secondary);color:var(--foreground);font:400 13px var(--font-sans,system-ui,sans-serif);outline:none}
 #qtc-window .qtc-q-other:focus{border-color:var(--chat-editor-accent-color,#4a9eff)}
+#qtc-window .qtc-q-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:10px}
+#qtc-window .qtc-q-hints{font-size:11.5px;color:var(--muted-foreground)}
+#qtc-window .qtc-btn-primary:disabled,#qtc-window .qtc-btn-secondary:disabled{opacity:.45;cursor:not-allowed}
 
 #qtc-window .qtc-editor-shell{position:relative;width:100%;margin:0 0 14px}
 #qtc-window .qtc-composer{position:relative;z-index:2;display:flex;flex-direction:column;min-height:var(--chat-editor-min-height,116px);padding:12px;border:1.5px solid var(--agent-gray-200,var(--border));border-radius:12px;background:var(--chat-editor-bg-primary,#262629);transition:border-color .15s ease,box-shadow .15s ease}
@@ -663,9 +676,12 @@ function showLocalTemporaryChat() {
   personalized: false,
   approval: 'default',
   execApproval: 'default',
+  userSetApproval: false,
   model: '',
+  userSetModel: false,
   effort: 'xhigh',
   lastOnEffort: 'xhigh',
+  userSetEffort: false,
   skill: '',
   workspaceCwd: '',
   workspaceName: '',
@@ -1117,6 +1133,7 @@ function showLocalTemporaryChat() {
   if (!APPROVAL_MODES.some((x) => x.id === newMode)) return;
   const prev = state.approval;
   state.approval = newMode;
+  state.userSetApproval = true;
   if (newMode !== 'plan') state.execApproval = newMode;
   renderModeBtn();
   if (prev === newMode) return;
@@ -1131,12 +1148,14 @@ function showLocalTemporaryChat() {
 
  const setModelChoice = async (modelId) => {
   state.model = modelId;
+  state.userSetModel = true;
   renderModelBtn();
   try { await apiPost({ sessionId: state.sessionId, setModel: modelId }); } catch {}
  };
 
  const setEffortChoice = async (effortId) => {
   state.effort = effortId;
+  state.userSetEffort = true;
   if (effortId !== 'off') state.lastOnEffort = effortId;
   renderModelBtn();
   const label = effortId === 'off' ? 'Thinking Off' : (EFFORT_MODES.find((x) => x.id === effortId)?.label || effortId);
@@ -1637,20 +1656,21 @@ function showLocalTemporaryChat() {
   activeApproval = { id: review.id, toolUseId: review.toolUseId, card, onKey };
  };
 
- // Interactive Question Card for ask_user_question (no permission prompt!)
+ // Interactive Question Card for ask_user_question (step-by-step wizard matching Normal Qwen Code Desktop)
  const showQuestionCard = (qEvent) => {
   dismissApproval();
-  const questions = Array.isArray(qEvent.questions) && qEvent.questions.length ? qEvent.questions : [{ header: 'Question', question: 'Please provide your answer:', options: [], multiSelect: false }];
-  const card = el('div', approvalDock, 'qtc-approval-card');
-  const hdr = el('div', card, 'qtc-approval-head');
-  hdr.append(ICONS.sparkle());
-  el('span', hdr, '', questions.length > 1 ? `Qwen has ${questions.length} questions` : 'Qwen has a question');
-  el('span', hdr, 'qtc-approval-badge', 'Question');
+  const questions = Array.isArray(qEvent.questions) && qEvent.questions.length
+   ? qEvent.questions
+   : [{ header: 'Question', question: 'Please provide your answer:', options: [], multiSelect: false }];
+  const total = questions.length;
+  let curIdx = 0;
+  let collapsed = false;
+  let sent = false;
 
   const selections = questions.map(() => ({ chosen: new Set(), custom: '' }));
-  const submitBtn = el('button', null, 'qtc-btn-primary', 'Submit answer');
-  submitBtn.type = 'button';
-
+  const isAnswered = (idx) => selections[idx].chosen.size > 0 || selections[idx].custom.trim().length > 0;
+  const isRequired = (q) => q?.required !== false;
+  const allReady = () => questions.every((q, idx) => !isRequired(q) || isAnswered(idx));
   const collectAnswers = () => {
    const out = {};
    questions.forEach((q, idx) => {
@@ -1661,97 +1681,219 @@ function showLocalTemporaryChat() {
    });
    return out;
   };
-  const syncSubmitState = () => {
-   const ans = collectAnswers();
-   submitBtn.disabled = Object.keys(ans).length === 0;
-  };
 
-  questions.forEach((q, idx) => {
-   const blk = el('div', card, 'qtc-q-block');
-   if (q.header) el('div', blk, 'qtc-q-hdr', q.header);
-   el('div', blk, 'qtc-q-text', q.question || 'Choose an option:');
-   const multi = q.multiSelect === true;
-   const opts = Array.isArray(q.options) ? q.options : [];
-   const optBtns = [];
-   if (opts.length) {
-    const list = el('div', blk, 'qtc-q-opts');
-    for (const opt of opts) {
-     const label = typeof opt === 'string' ? opt : (opt?.label || '');
-     const desc = typeof opt === 'object' ? (opt?.description || '') : '';
-     if (!label) continue;
-     const btn = el('button', list, 'qtc-q-opt');
-     btn.type = 'button';
-     if (multi) btn.setAttribute('data-multi', 'true');
-     const mark = el('span', btn, 'qtc-q-mark');
-     const body = el('span', btn, 'qtc-pop-body');
-     el('span', body, 'qtc-pop-label', label);
-     if (desc) el('span', body, 'qtc-pop-desc', desc);
-     btn.onclick = () => {
-      const sel = selections[idx].chosen;
-      if (multi) {
-       if (sel.has(label)) sel.delete(label);
-       else sel.add(label);
-      } else {
-       sel.clear();
-       sel.add(label);
-       otherIn.value = '';
-       selections[idx].custom = '';
-      }
-      for (const ob of optBtns) {
-       const isSel = sel.has(ob.label);
-       ob.btn.setAttribute('data-selected', String(isSel));
-       ob.mark.replaceChildren(...(isSel ? [ICONS.check()] : []));
-      }
-      syncSubmitState();
-     };
-     optBtns.push({ btn, mark, label });
-    }
-   }
-   const otherIn = el('input', blk, 'qtc-q-other');
-   otherIn.type = 'text';
-   otherIn.placeholder = opts.length ? 'Or type a custom answer…' : 'Type your answer…';
-   otherIn.addEventListener('input', () => {
-    selections[idx].custom = otherIn.value;
-    if (!multi && otherIn.value.trim()) {
-     selections[idx].chosen.clear();
-     for (const ob of optBtns) { ob.btn.setAttribute('data-selected', 'false'); ob.mark.replaceChildren(); }
-    }
-    syncSubmitState();
-   });
-   otherIn.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter' && !ev.shiftKey && !submitBtn.disabled) {
-     ev.preventDefault();
-     void sendDecision(true);
-    }
-   });
-  });
+  const card = el('div', approvalDock, 'qtc-approval-card');
+  const hdr = el('div', card, 'qtc-approval-head');
+  hdr.append(ICONS.sparkle());
+  const titleSpan = el('span', hdr, '', '');
+  const topRight = el('div', hdr, 'qtc-q-top-right');
+  const tabsWrap = total > 1 ? el('div', topRight, 'qtc-q-tabs') : null;
+  const collapseBtn = el('button', topRight, 'qtc-q-collapse', 'Collapse');
+  collapseBtn.type = 'button';
 
-  const actions = el('div', card, 'qtc-approval-actions');
-  actions.append(submitBtn);
+  const bodyWrap = el('div', card, '');
+  const blk = el('div', bodyWrap, 'qtc-q-block');
+  const foot = el('div', bodyWrap, 'qtc-q-foot');
+  const hintsEl = el('span', foot, 'qtc-q-hints', '');
+  const actions = el('div', foot, 'qtc-approval-actions');
+
   const skipBtn = el('button', actions, 'qtc-btn-secondary');
   skipBtn.type = 'button';
   skipBtn.append(el('span', null, '', 'Skip'), el('span', null, 'qtc-kbd', 'Esc'));
 
-  let sent = false;
+  const prevBtn = total > 1 ? el('button', actions, 'qtc-btn-secondary', 'Previous') : null;
+  if (prevBtn) prevBtn.type = 'button';
+  const nextBtn = total > 1 ? el('button', actions, 'qtc-btn-secondary', 'Next') : null;
+  if (nextBtn) nextBtn.type = 'button';
+
+  const submitBtn = el('button', actions, 'qtc-btn-primary');
+  submitBtn.type = 'button';
+  submitBtn.append(el('span', null, '', 'Submit'), el('span', null, 'qtc-kbd', 'Ctrl↵'));
+
+  let activeOptHandlers = [];
+  let activeOtherIn = null;
+
   const sendDecision = async (allow) => {
    if (sent) return;
    const answers = allow ? collectAnswers() : undefined;
-   if (allow && (!answers || !Object.keys(answers).length)) return;
+   if (allow && (!answers || !Object.keys(answers).length || !allReady())) return;
    sent = true;
    submitBtn.disabled = skipBtn.disabled = true;
+   if (prevBtn) prevBtn.disabled = true;
+   if (nextBtn) nextBtn.disabled = true;
    dismissApproval();
    try {
     await apiPost({ decision: qEvent.id, allow, answers });
    } catch {}
   };
 
+  const syncButtons = () => {
+   titleSpan.textContent = total > 1 ? `Question ${curIdx + 1} of ${total}` : 'Qwen has a question';
+   if (tabsWrap) {
+    tabsWrap.replaceChildren();
+    questions.forEach((q, idx) => {
+     const tab = el('button', tabsWrap, 'qtc-q-tab');
+     tab.type = 'button';
+     tab.setAttribute('data-active', String(idx === curIdx));
+     tab.setAttribute('data-answered', String(isAnswered(idx)));
+     tab.title = `${idx + 1}. ${q.header || q.question || 'Question'}`;
+     tab.setAttribute('aria-label', `Question ${idx + 1} of ${total}`);
+     tab.onclick = () => { curIdx = idx; renderStep(); };
+    });
+   }
+   if (prevBtn) prevBtn.disabled = sent || curIdx <= 0;
+   if (nextBtn) {
+    nextBtn.disabled = sent || curIdx >= total - 1;
+    nextBtn.className = (curIdx < total - 1 && isAnswered(curIdx)) ? 'qtc-btn-primary' : 'qtc-btn-secondary';
+   }
+   const canSubmit = !sent && allReady() && Object.keys(collectAnswers()).length > 0;
+   submitBtn.disabled = !canSubmit;
+   if (total > 1 && curIdx < total - 1) {
+    submitBtn.className = 'qtc-btn-secondary';
+    hintsEl.textContent = '1–9 select · ←/→ switch · Enter next · Ctrl+Enter submit';
+   } else {
+    submitBtn.className = 'qtc-btn-primary';
+    hintsEl.textContent = total > 1 ? '1–9 select · ← prev · Enter / Ctrl+Enter submit' : '1–9 select · Enter submit · Esc skip';
+   }
+  };
+
+  const renderStep = () => {
+   blk.replaceChildren();
+   activeOptHandlers = [];
+   activeOtherIn = null;
+   const q = questions[curIdx];
+   if (q.header) el('div', blk, 'qtc-q-hdr', q.header);
+   const multi = q.multiSelect === true;
+   el('div', blk, 'qtc-q-text', (q.question || 'Choose an option:') + (multi ? ' (Select all that apply)' : ''));
+   const opts = Array.isArray(q.options) ? q.options : [];
+   el('div', blk, 'qtc-q-sub', opts.length ? (multi ? 'Select one or more options, or type a custom answer.' : 'Select an option, or type a custom answer.') : 'Type your answer below.');
+
+   const optBtns = [];
+   const syncOptionStyles = () => {
+    const sel = selections[curIdx].chosen;
+    for (const ob of optBtns) {
+     const isSel = sel.has(ob.label);
+     ob.btn.setAttribute('data-selected', String(isSel));
+     ob.num.replaceChildren(...(isSel && multi ? [ICONS.check()] : [document.createTextNode(String(ob.index + 1))]));
+    }
+   };
+
+   const selectOption = (label) => {
+    const sel = selections[curIdx].chosen;
+    if (multi) {
+     if (sel.has(label)) sel.delete(label);
+     else sel.add(label);
+    } else {
+     sel.clear();
+     sel.add(label);
+     if (activeOtherIn) activeOtherIn.value = '';
+     selections[curIdx].custom = '';
+    }
+    syncOptionStyles();
+    syncButtons();
+   };
+
+   if (opts.length) {
+    const list = el('div', blk, 'qtc-q-opts');
+    opts.forEach((opt, optIdx) => {
+     const label = typeof opt === 'string' ? opt : (opt?.label || '');
+     const desc = typeof opt === 'object' ? (opt?.description || '') : '';
+     const recommended = typeof opt === 'object' && opt?.recommended === true;
+     if (!label) return;
+     const btn = el('button', list, 'qtc-q-opt');
+     btn.type = 'button';
+     if (multi) btn.setAttribute('data-multi', 'true');
+     const num = el('span', btn, 'qtc-q-num', String(optIdx + 1));
+     const body = el('span', btn, 'qtc-pop-body');
+     const lrow = el('span', body, 'qtc-q-label-row');
+     el('span', lrow, 'qtc-pop-label', label);
+     if (recommended) el('span', lrow, 'qtc-q-rec', 'Recommended');
+     if (desc) el('span', body, 'qtc-pop-desc', desc);
+     btn.onclick = () => selectOption(label);
+     optBtns.push({ btn, num, label, index: optIdx });
+     activeOptHandlers.push(() => selectOption(label));
+    });
+    syncOptionStyles();
+   }
+
+   const otherIn = el('input', blk, 'qtc-q-other');
+   otherIn.type = 'text';
+   otherIn.value = selections[curIdx].custom || '';
+   otherIn.placeholder = opts.length ? 'Or type a custom answer…' : 'Type your answer…';
+   activeOtherIn = otherIn;
+   otherIn.addEventListener('input', () => {
+    selections[curIdx].custom = otherIn.value;
+    if (!multi && otherIn.value.trim()) {
+     selections[curIdx].chosen.clear();
+     syncOptionStyles();
+    }
+    syncButtons();
+   });
+   otherIn.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+     ev.preventDefault();
+     if (!submitBtn.disabled) void sendDecision(true);
+    } else if (ev.key === 'Enter' && !ev.shiftKey) {
+     ev.preventDefault();
+     if (curIdx < total - 1 && isAnswered(curIdx)) {
+      curIdx += 1;
+      renderStep();
+     } else if (!submitBtn.disabled) {
+      void sendDecision(true);
+     }
+    }
+   });
+
+   syncButtons();
+  };
+
+  collapseBtn.onclick = () => {
+   collapsed = !collapsed;
+   bodyWrap.hidden = collapsed;
+   collapseBtn.textContent = collapsed ? 'Expand' : 'Collapse';
+  };
+  if (prevBtn) prevBtn.onclick = () => { if (curIdx > 0) { curIdx -= 1; renderStep(); } };
+  if (nextBtn) nextBtn.onclick = () => { if (curIdx < total - 1) { curIdx += 1; renderStep(); } };
   submitBtn.onclick = () => void sendDecision(true);
   skipBtn.onclick = () => void sendDecision(false);
-  syncSubmitState();
+
+  renderStep();
 
   const onKey = (ev) => {
    if (activePopover) return;
-   if (ev.key === 'Escape') { ev.preventDefault(); void sendDecision(false); }
+   if (ev.key === 'Escape') { ev.preventDefault(); void sendDecision(false); return; }
+   if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+    ev.preventDefault();
+    if (!submitBtn.disabled) void sendDecision(true);
+    return;
+   }
+   const tag = (document.activeElement?.tagName || '').toLowerCase();
+   const typing = tag === 'input' || tag === 'textarea';
+   if (typing || collapsed) return;
+   if (ev.key === 'ArrowLeft' && total > 1 && curIdx > 0) {
+    ev.preventDefault();
+    curIdx -= 1;
+    renderStep();
+   } else if (ev.key === 'ArrowRight' && total > 1 && curIdx < total - 1) {
+    ev.preventDefault();
+    curIdx += 1;
+    renderStep();
+   } else if (ev.key >= '1' && ev.key <= '9') {
+    const n = parseInt(ev.key, 10) - 1;
+    if (n >= 0 && n < activeOptHandlers.length) {
+     ev.preventDefault();
+     activeOptHandlers[n]();
+    }
+   } else if (ev.key === 'Enter' && !ev.shiftKey) {
+    if (curIdx < total - 1 && isAnswered(curIdx)) {
+     ev.preventDefault();
+     curIdx += 1;
+     renderStep();
+    } else if (!submitBtn.disabled) {
+     ev.preventDefault();
+     void sendDecision(true);
+    }
+   }
   };
   document.addEventListener('keydown', onKey, true);
   activeApproval = { id: qEvent.id, toolUseId: qEvent.toolUseId, card, onKey };
@@ -2542,13 +2684,15 @@ ${existing}` : existing) : (item.text || '');
    if (Array.isArray(info.models) && info.models.length) state.models = info.models;
    if (Array.isArray(info.skills)) state.skills = info.skills;
    if (Array.isArray(info.workspaces)) state.workspaces = info.workspaces;
-   if (info.current && state.models.some((m) => m.id === info.current)) state.model = info.current;
-   else if (state.models.length && (!state.model || !state.models.some((m) => m.id === state.model))) state.model = state.models[0].id;
-   if (info.defaultEffort && (info.defaultEffort === 'off' || EFFORT_MODES.some((e) => e.id === info.defaultEffort))) {
+   if (!state.userSetModel) {
+    if (info.current && state.models.some((m) => m.id === info.current)) state.model = info.current;
+    else if (state.models.length && (!state.model || !state.models.some((m) => m.id === state.model))) state.model = state.models[0].id;
+   }
+   if (!state.userSetEffort && info.defaultEffort && (info.defaultEffort === 'off' || EFFORT_MODES.some((e) => e.id === info.defaultEffort))) {
     state.effort = info.defaultEffort;
     if (info.defaultEffort !== 'off') state.lastOnEffort = info.defaultEffort;
    }
-   if (info.defaultApproval && APPROVAL_MODES.some((m) => m.id === info.defaultApproval)) {
+   if (!state.userSetApproval && info.defaultApproval && APPROVAL_MODES.some((m) => m.id === info.defaultApproval)) {
     state.approval = info.defaultApproval;
     if (info.defaultApproval !== 'plan') state.execApproval = info.defaultApproval;
    }

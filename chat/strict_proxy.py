@@ -561,6 +561,7 @@ STRICT_ADDENDUM = (
     '- When you need user clarification or choices and ask_user_question is available, call tool="ask_user_question" in mode="tools" instead of ending the turn with a plain-text question.\n'
     '- Write/save/read plain local files (.py, .txt, .md, .json, .csv, .ini, .log) with write_file/read_file (forward slashes in file_path), NOT load_skill.\n'
     '- When a matching direct tool exists (e.g., create_<format>, read_file, write_file, edit, grep_search, glob, web_fetch for a known static URL unless browsing/clicking/searching in Brave is needed, run_shell_command), prefer it over load_skill; copy exact requested fields and omit unrequested optional fields.\n'
+    '- Before running any specialist skill workflow (such as agent-browser or local-* document/data/math skills), ALWAYS call load_skill {"skill": "<exact-name>"} first to read its exact launcher command and paths (unless that skill was already loaded earlier in this conversation); NEVER guess script paths from memory or directory listings and NEVER invoke raw agent-browser / node_modules CLIs directly.\n'
     '- For run_shell_command, strictly follow the active shell syntax and quoting rules shown in its description below (never use bash-only commands/quoting in PowerShell or cmd.exe; prefer read_file/grep_search/glob/edit over cat/grep/find/sed).\n'
     '- If web_fetch fails or is blocked by the site (e.g., HTTP 403/429, bot/JS wall, empty content, or fetch error, NOT user denial), fall back to load_skill {"skill": "agent-browser"} when available.\n'
     '- For skills (never mix query_skills and load_skill, and emit at most 1 skill call per turn):\n'
@@ -952,7 +953,7 @@ def build_anyof_schema(
             params_copy = copy.deepcopy(raw_params)
             props = params_copy.get('properties') or {}
             req = list(params_copy.get('required') or [])
-            if isinstance(props, dict) and 'tool' not in props:
+            if isinstance(props, dict) and 'tool' not in props and set(props) != {'arguments'}:
                 flat_props: dict[str, Any] = {'tool': {'const': tname}}
                 flat_props.update(props)
                 branches.append({
@@ -1032,11 +1033,20 @@ def normalize_and_cap_calls(
     for item in raw_calls:
         if not isinstance(item, dict):
             continue
-        name = item.get('tool') if isinstance(item.get('tool'), str) else item.get('name')
-        if isinstance(item.get('arguments'), dict) and set(item) <= {'tool', 'name', 'arguments'}:
-            args = dict(item['arguments'])
+        if isinstance(item.get('tool'), str):
+            name = item['tool']
+            if set(item) == {'tool', 'arguments'} and isinstance(item.get('arguments'), dict):
+                args = dict(item['arguments'])
+            else:
+                args = {k: v for k, v in item.items() if k != 'tool'}
+        elif isinstance(item.get('name'), str):
+            name = item['name']
+            if set(item) == {'name', 'arguments'} and isinstance(item.get('arguments'), dict):
+                args = dict(item['arguments'])
+            else:
+                args = {k: v for k, v in item.items() if k != 'name'}
         else:
-            args = {k: v for k, v in item.items() if k not in ('tool', 'name')}
+            continue
         if not isinstance(name, str) or not isinstance(args, dict):
             continue
 
@@ -1970,6 +1980,14 @@ def make_handler(state: StrictProxyState):
             tools = payload.get('tools') or []
             is_stream = bool(payload.get('stream'))
             tool_choice = payload.get('tool_choice')
+            raw_max = payload.get('max_completion_tokens')
+            if raw_max is None:
+                raw_max = payload.get('max_tokens')
+            orig_max = (
+                int(raw_max)
+                if isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool) and int(raw_max) > 0
+                else 0
+            )
             if (
                 not state.is_enabled()
                 or not isinstance(tools, list)
@@ -1978,6 +1996,13 @@ def make_handler(state: StrictProxyState):
                 or payload.get('response_format') is not None
             ):
                 state.inc('passthrough')
+                # Keep Strict: OFF 100% transparent; when Strict is ON, prevent tiny non-streaming
+                # background side-queries (e.g., max_tokens <= 256 summaries) from running hidden thinking.
+                if state.is_enabled() and not is_stream and 0 < orig_max <= 256:
+                    th_en, th_fwd = _extract_thinking_controls(payload)
+                    if th_en and not th_fwd:
+                        nt_body = json.dumps(_strip_thinking_controls_for_nothink(payload), ensure_ascii=False).encode('utf8')
+                        return self._forward_raw('POST', self.path, nt_body, fwd_headers, is_stream, alt_body=raw)
                 return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
 
             # Strict `anyOf` decision call on EVERY action turn
@@ -2010,6 +2035,7 @@ def make_handler(state: StrictProxyState):
                     return
                 return self._send_json(200, make_text_completion(model_name, refusal, {}))
             forced_name = (tool_choice.get('function') or {}).get('name') if isinstance(tool_choice, dict) and tool_choice.get('type') == 'function' else None
+            is_schema_side_query = (forced_name == 'respond_in_schema' and len(tools) == 1)
             require_call = (tool_choice == 'required') or bool(forced_name)
             allow_status = not require_call
             try:
@@ -2026,23 +2052,24 @@ def make_handler(state: StrictProxyState):
                 if isinstance(t, dict)
             )
             thinking_enabled, think_fields = _extract_thinking_controls(payload)
-            raw_max = payload.get('max_completion_tokens')
-            if raw_max is None:
-                raw_max = payload.get('max_tokens')
-            orig_max = (
-                int(raw_max)
-                if isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool) and int(raw_max) > 0
-                else 0
-            )
+            if is_schema_side_query and not is_stream and thinking_enabled and not think_fields and 0 < orig_max <= 256:
+                thinking_enabled = False
+                think_fields = {'chat_template_kwargs': {'enable_thinking': False}}
 
             tool_summary = _format_tool_summary(tools, forced_name)
-            sys_add = STRICT_ADDENDUM
-            if tool_summary:
-                sys_add += (
-                    '\nDirect tools available (prefer a matching direct tool over load_skill; '
-                    'follow each parameter description strictly and OMIT optional parameters unless explicitly requested with a value in the user message — never invent defaults):\n'
-                    + tool_summary
+            if is_schema_side_query:
+                sys_add = (
+                    'Return a single valid JSON object matching the required respond_in_schema schema.'
+                    + (('\n' + tool_summary) if tool_summary else '')
                 )
+            else:
+                sys_add = STRICT_ADDENDUM
+                if tool_summary:
+                    sys_add += (
+                        '\nDirect tools available (prefer a matching direct tool over load_skill; '
+                        'follow each parameter description strictly and OMIT optional parameters unless explicitly requested with a value in the user message — never invent defaults):\n'
+                        + tool_summary
+                    )
 
             use_stream_anyof = is_stream and thinking_enabled
             anyof_messages = _append_system_addendum(messages, sys_add)
@@ -2068,8 +2095,11 @@ def make_handler(state: StrictProxyState):
                     if payload.get(skey) is not None:
                         anyof_payload[skey] = payload[skey]
             else:
-                eff_max = orig_max or 2048
-                router_max = max(2048, min(eff_max, 8192)) if has_writer else max(512, min(eff_max, 1536))
+                if is_schema_side_query:
+                    router_max = max(256, min(orig_max or 1024, 4096))
+                else:
+                    eff_max = orig_max or 2048
+                    router_max = max(2048, min(eff_max, 8192)) if has_writer else max(512, min(eff_max, 1536))
                 anyof_payload['max_tokens'] = router_max
                 anyof_payload['temperature'] = 0
             anyof_payload.update(think_fields)
