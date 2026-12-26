@@ -10,6 +10,7 @@ const QTC_WRITE_MEMORY_TOOLS = ['save_memory', 'manage_memory', 'write_memory', 
 const QTC_ALL_MEMORY_TOOLS = ['save_memory', 'manage_memory', 'search_memory', 'write_memory', 'delete_memory'];
 const QTC_FILE_WRITE_TOOLS = new Set(['edit', 'write_file', 'notebook_edit', 'replace', 'create_file', 'multi_edit']);
 const QTC_EDIT_TOOLS = QTC_FILE_WRITE_TOOLS;
+const QTC_READ_ONLY_TOOLS = new Set(['read_file', 'grep_search', 'glob', 'list_directory', 'lsp', 'zoom_image']);
 const QTC_MODES = ['default', 'auto-edit', 'auto', 'yolo', 'plan'];
 const QTC_EFFORTS = ['off', 'low', 'high', 'xhigh'];
 const QTC_ALLOWED_IMG_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
@@ -324,7 +325,8 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
    if (entry.sessionId !== s.id) continue;
    const lower = String(entry.toolName || '').toLowerCase();
    if (lower === 'ask_user_question' || QTC_WRITE_MEMORY_TOOLS.includes(lower)) continue;
-   const autoOk = mode === 'yolo' || (mode === 'auto-edit' && QTC_EDIT_TOOLS.has(lower));
+   const readOnlyAuto = (mode === 'auto' || mode === 'auto-edit') && QTC_READ_ONLY_TOOLS.has(lower) && !entry.protectedRead;
+   const autoOk = mode === 'yolo' || (mode === 'auto-edit' && QTC_EDIT_TOOLS.has(lower)) || readOnlyAuto;
    if (autoOk) {
     pendingTemporaryActions.delete(id);
     entry.resolve({ allow: true, reason: 'mode_switch', mode });
@@ -1085,6 +1087,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
 
   // Path-level protection: never allow file write tools to mutate real ~/.qwen or any QWEN.md file.
   const realQwenRootLower = pathQ.resolve(pathQ.join(userQ, '.qwen')).toLowerCase();
+  const realMemoriesRootLower = pathQ.resolve(pathQ.join(userQ, '.qwen', 'memories')).toLowerCase();
   const isProtectedMemoryPath = (filePath, baseCwd) => {
    if (typeof filePath !== 'string' || !filePath.trim()) return false;
    const resolved = pathQ.resolve(baseCwd || userQ, filePath).toLowerCase();
@@ -1092,6 +1095,11 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
    const baseName = pathQ.basename(resolved);
    if (baseName === 'qwen.md' || baseName === 'qwen.local.md') return true;
    return false;
+  };
+  const isProtectedMemoryReadPath = (filePath, baseCwd) => {
+   if (personalized || typeof filePath !== 'string' || !filePath.trim()) return false;
+   const resolved = pathQ.resolve(baseCwd || userQ, filePath).toLowerCase();
+   return resolved === realMemoriesRootLower || resolved.startsWith(realMemoriesRootLower + pathQ.sep);
   };
 
   // Get or create persistent volatile CLI session for this temporary chat
@@ -1179,8 +1187,8 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     telemetry: { enabled: false },
     security: { auth: { selectedType: 'openai' } },
     memory: {
-     enableManagedAutoMemory: personalized,
-     enableStructuredMemoryRecall: personalized,
+     enableManagedAutoMemory: false,
+     enableStructuredMemoryRecall: false,
      enableManagedAutoDream: false,
      enableAutoSkill: false,
      enableTeamMemory: false,
@@ -1286,7 +1294,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
         this.interruptDrainPromise = null;
         resolveDrain(false);
        }
-      }, 5000);
+      }, 10000);
       this.onInterruptDrained = (ok) => {
        clearTimeout(t);
        this.interruptDrainPromise = null;
@@ -1406,8 +1414,20 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
      return;
     }
 
+    // Block reading saved ~/.qwen/memories directly when Unpersonalized
+    const readTarget = params.path || params.file_path || params.dir_path || params.directory || '';
+    const protectedRead = !session.personalized && QTC_READ_ONLY_TOOLS.has(lower) && isProtectedMemoryReadPath(readTarget, session.cwd);
+    if (protectedRead) {
+     respond(false, 'Reading saved user memories is disabled in Unpersonalized Temporary Chat.');
+     return;
+    }
+
     const mode = session.approvalMode;
-    if (mode === 'yolo' || (mode === 'auto-edit' && QTC_EDIT_TOOLS.has(lower))) {
+    if (
+     mode === 'yolo' ||
+     (mode === 'auto-edit' && (QTC_EDIT_TOOLS.has(lower) || QTC_READ_ONLY_TOOLS.has(lower))) ||
+     (mode === 'auto' && QTC_READ_ONLY_TOOLS.has(lower))
+    ) {
      respond(true);
      if (session.activeTurn) {
       session.activeTurn.emit({ approvalResolved: { toolUseId, name: toolName, outcome: 'auto_approved', mode } });
@@ -1658,7 +1678,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
   for (const [id,att] of fileIndex) {
    if(already.has(id)&&!currentKeys.has(id)){
     const old=already.get(id);
-    if(await fsQ.stat(old).then(v=>v.isFile(),()=>false)){localFiles.push(old);continue}
+    if(await fsQ.stat(old).then(v=>v.isFile(),()=>false)){continue}
    }
    if (!att || typeof att !== 'object') continue;
    session.attachSeq += 1;

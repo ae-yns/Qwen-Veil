@@ -2117,6 +2117,7 @@ ${existing}` : existing) : (item.text || '');
   let turnUsage = null;
   let turnModel = state.model;
   const toolCards = new Map();
+  const completedTools = [];
 
   const shouldStick = () => scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 120;
   const scrollDown = () => { scroll.scrollTop = scroll.scrollHeight; };
@@ -2322,7 +2323,14 @@ ${existing}` : existing) : (item.text || '');
      }
      if (ev.toolResult) {
       const tc = toolCards.get(ev.toolResult.id);
-      if (tc) tc.setOutput(ev.toolResult.content, ev.toolResult.isError);
+      if (tc) {
+       tc.setOutput(ev.toolResult.content, ev.toolResult.isError);
+       if (completedTools.length < 12) {
+        const sub = tc.subSpan?.textContent ? ` (${tc.subSpan.textContent.slice(0, 80)})` : '';
+        const outSnip = String(ev.toolResult.content || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+        completedTools.push(`${tc.name}${sub}: ${ev.toolResult.isError ? '[error] ' : ''}${outSnip || 'done'}`);
+       }
+      }
       return;
      }
      if (ev.question) {
@@ -2432,10 +2440,14 @@ ${existing}` : existing) : (item.text || '');
    if (mySeq === activeTurnSeq) dismissApproval();
    if (!d.isConnected) return;
    if (controller.signal.aborted) {
-    if (fullAnswerText) {
+    const partialParts = [];
+    if (completedTools.length) partialParts.push('[Completed tools before interrupt: ' + completedTools.join(' | ') + ']');
+    if (fullAnswerText) partialParts.push(fullAnswerText);
+    const interruptedSummary = (partialParts.length ? partialParts.join('\n') + '\n' : '') + '[Interrupted by user — continue directly from the next user message without repeating completed work.]';
+    if (text || sentAttachments.length || partialParts.length) {
      state.history.push(
       { role: 'user', content: text || '[Attached files]' },
-      { role: 'assistant', content: fullAnswerText }
+      { role: 'assistant', content: interruptedSummary }
      );
     }
     el('div', turnEl, 'qtc-meta-note', mySeq !== activeTurnSeq ? 'Interrupted by new message.' : 'Stopped.');
