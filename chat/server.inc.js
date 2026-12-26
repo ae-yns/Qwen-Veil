@@ -1146,7 +1146,9 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
      ...(p.generationConfig || {}),
      extra_body: {
       ...((p.generationConfig && p.generationConfig.extra_body) || {}),
-      reasoning_effort: effort,
+      ...(effort === 'off'
+       ? { enable_thinking: false, chat_template_kwargs: { enable_thinking: false } }
+       : { reasoning_effort: effort }),
      },
     },
     capabilities: {
@@ -1189,7 +1191,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     model: {
      name: activeModel,
      baseUrl: activeBaseUrl,
-     reasoningEffort: effort === 'off' ? 'low' : effort,
+     reasoningEffort: effort === 'off' ? 'none' : effort,
     },
     permissions: { deny: denyRules },
     tools: { exclude: blockedTools },
