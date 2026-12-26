@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import datetime
+import gzip
 import hashlib
 import ipaddress
 import json
@@ -942,6 +943,15 @@ def _patch_runtime_files(
             if fp.edits
         ]
 
+    def _sync_sidecars(tgt: Path, buf: bytes) -> None:
+        gz = tgt.with_name(tgt.name + '.gz')
+        if gz.is_file():
+            gz.write_bytes(gzip.compress(buf, compresslevel=6))
+        for ext in ('.br', '.zst'):
+            sc = tgt.with_name(tgt.name + ext)
+            if sc.is_file():
+                sc.unlink()
+
     js_to_check: list[tuple[Path, bytes]] = []
     for key, norm in file_specs:
         if key not in files:
@@ -965,11 +975,13 @@ def _patch_runtime_files(
         else:
             data += b'\n<!-- Modified by Qwen Veil -->\n'
             target.write_bytes(data)
+            _sync_sidecars(target, data)
 
     def _check_and_write_js(pair: tuple[Path, bytes]) -> None:
         tgt, buf = pair
         run(str(node), '--input-type=module', '--check', input=buf)
         tgt.write_bytes(buf)
+        _sync_sidecars(tgt, buf)
 
     if js_to_check:
         with ThreadPoolExecutor(max_workers=min(4, len(js_to_check))) as pool:
@@ -1016,17 +1028,32 @@ def _smoke_test_staged_server(
     base_url = f'http://127.0.0.1:{port}'
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def req_api(path: str, payload: object | None = None, *, auth: bool = True, timeout: float = 15.0) -> tuple[int, bytes]:
+    def req_api(
+        path: str,
+        payload: object | None = None,
+        *,
+        auth: bool = True,
+        timeout: float = 15.0,
+        accept_gzip: bool = False,
+    ) -> tuple[int, bytes]:
         headers = {'Origin': base_url, 'Sec-Fetch-Site': 'same-origin', 'X-Temporary-Chat': '1'}
         if auth:
             headers['Authorization'] = 'Bearer ' + token
+        if accept_gzip:
+            headers['Accept-Encoding'] = 'br, gzip'
         body = None
         if payload is not None:
             headers['Content-Type'] = 'application/json'
             body = json.dumps(payload).encode('utf8')
         r = urllib.request.Request(base_url + path, data=body, headers=headers)
         with opener.open(r, timeout=timeout) as resp:
-            return resp.status, resp.read()
+            raw = resp.read()
+            ce = (resp.headers.get('Content-Encoding') or '').lower()
+            if ce == 'gzip':
+                raw = gzip.decompress(raw)
+            elif ce and ce != 'identity':
+                raise RuntimeError(f'Unexpected Content-Encoding {ce!r} for {path} (stale compressed sidecar?)')
+            return resp.status, raw
 
     with tempfile.TemporaryDirectory(prefix='veil-stage-smoke-') as td:
         troot = Path(td)
@@ -1135,15 +1162,15 @@ def _smoke_test_staged_server(
                 if err.code not in (401, 403):
                     raise RuntimeError(f'Unexpected unauthenticated /health HTTP status: {err.code}')
 
-            # 2. Web shell HTML & cache-busted JS bundle (first non-/health request triggers deferred Express boot)
-            _, html_bytes = req_api('/', timeout=45.0)
+            # 2. Web shell HTML & cache-busted JS bundle (test with Accept-Encoding: gzip just like WebView2/browsers)
+            _, html_bytes = req_api('/', timeout=45.0, accept_gzip=True)
             html_s = html_bytes.decode('utf8', errors='replace')
             if '<title>Qwen Veil</title>' not in html_s or '?veil=1' not in html_s:
                 raise RuntimeError('Staged server / response missing Qwen Veil HTML patch markers')
             m_js = re.search(r'/assets/(index-[A-Za-z0-9_-]+\.js)\?veil=1', html_s)
             if not m_js:
                 raise RuntimeError('Staged server / response missing patched index-*.js?veil=1 script tag')
-            _, js_bytes = req_api(f'/assets/{m_js.group(1)}?veil=1', timeout=15.0)
+            _, js_bytes = req_api(f'/assets/{m_js.group(1)}?veil=1', timeout=15.0, accept_gzip=True)
             js_s = js_bytes.decode('utf8', errors='replace')
             if temp and 'onClick:showLocalTemporaryChat' not in js_s:
                 raise RuntimeError('Staged server JS bundle missing Temporary Chat hook')
@@ -1246,13 +1273,29 @@ def _verify_staged(
             hk_js = (stage / 'App/qwen-code' / hooks_rel).read_text('utf8')
             if 'windowsHide:true' not in hk_js and 'windowsHide: true' not in hk_js:
                 raise ValueError(f'Hook windowsHide patch check failed in staging ({hooks_rel})')
-    html = (stage / 'App/qwen-code/lib/web-shell/index.html').read_text('utf8')
+    html_path = stage / 'App/qwen-code/lib/web-shell/index.html'
+    html_bytes = html_path.read_bytes()
+    html = html_bytes.decode('utf8')
     if '<title>Qwen Veil</title>' not in html or '?veil=1' not in html:
         raise ValueError('index.html branding/cache-bust patch check failed in staging')
+    html_gz = html_path.with_name(html_path.name + '.gz')
+    if html_gz.is_file() and gzip.decompress(html_gz.read_bytes()) != html_bytes:
+        raise ValueError('Stale index.html.gz sidecar in staging')
+    for ext in ('.br', '.zst'):
+        if html_path.with_name(html_path.name + ext).is_file():
+            raise ValueError(f'Stale index.html{ext} sidecar in staging')
     m_js = re.search(r'assets/(index-[A-Za-z0-9_-]+\.js)', html)
     if not m_js:
         raise ValueError('Could not determine main web-shell index bundle from index.html')
-    js = (stage / 'App/qwen-code/lib/web-shell/assets' / m_js.group(1)).read_text('utf8')
+    js_path = stage / 'App/qwen-code/lib/web-shell/assets' / m_js.group(1)
+    js_bytes = js_path.read_bytes()
+    js = js_bytes.decode('utf8')
+    js_gz = js_path.with_name(js_path.name + '.gz')
+    if js_gz.is_file() and gzip.decompress(js_gz.read_bytes()) != js_bytes:
+        raise ValueError(f'Stale {js_gz.name} sidecar in staging')
+    for ext in ('.br', '.zst'):
+        if js_path.with_name(js_path.name + ext).is_file():
+            raise ValueError(f'Stale {js_path.name}{ext} sidecar in staging')
     if ('onClick:showLocalTemporaryChat' in js) != temp:
         raise ValueError('Temporary Chat button patch check failed in staging')
     if ('.jsx(LocalBrowserPermControl,' in js) != (browser or strict):
