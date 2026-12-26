@@ -40,8 +40,11 @@ from typing import Any
 MAX_PARALLEL_CALLS = 4
 SHELL_TOOL_NAMES = {'run_shell_command', 'shell', 'bash', 'execute_command', 'execute'}
 SAFE_PARALLEL_TOOLS = {'read_file', 'write_file', 'glob', 'grep', 'grep_search', 'list_directory', 'ls', 'search_memory'}
+STREAMABLE_WRITER_TOOLS = {'write_file', 'edit', 'create_file', 'notebook_edit'}
 RICH_DESC_TOOLS = SHELL_TOOL_NAMES | {'edit', 'write_file', 'read_file', 'grep_search', 'glob', 'ask_user_question'}
 CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+ANYOF_FIRST_TOOL_RE = re.compile(r'"mode"\s*:\s*"tools"\s*,\s*"calls"\s*:\s*\[\s*\{\s*"tool"\s*:\s*"([A-Za-z0-9_.-]+)"')
+ANYOF_FILEPATH_RE = re.compile(r'"(?:file_path|notebook_path|path)"\s*:\s*"((?:[^"\\]|\\.)*)"')
 
 
 class _ClientDisconnected(Exception):
@@ -1371,6 +1374,7 @@ def format_sse_tool_calls(
     cid: str | None = None,
     created: int | None = None,
     include_role: bool = True,
+    prepared_first_id: str | None = None,
 ) -> bytes:
     cid = cid or ('chatcmpl-strict-' + uuid.uuid4().hex[:12])
     created = created or int(time.time())
@@ -1399,16 +1403,23 @@ def format_sse_tool_calls(
             'model': model,
             'choices': [{'index': 0, 'delta': c_delta, 'finish_reason': None}],
         })
-    # Indexed tool_call deltas (OpenAI streaming spec)
-    indexed = [
-        {
-            'index': idx,
-            'id': tc['id'],
-            'type': 'function',
-            'function': {'name': tc['function']['name'], 'arguments': tc['function']['arguments']},
-        }
-        for idx, tc in enumerate(tool_calls)
-    ]
+    # Indexed tool_call deltas (OpenAI streaming spec). When call 0 was already prepared
+    # live (`prepared_first_id`), send only its argument continuation so consumers never
+    # see a duplicate/conflicting tool call identity.
+    indexed = []
+    for idx, tc in enumerate(tool_calls):
+        if idx == 0 and prepared_first_id:
+            indexed.append({
+                'index': 0,
+                'function': {'arguments': tc['function']['arguments']},
+            })
+        else:
+            indexed.append({
+                'index': idx,
+                'id': tc['id'],
+                'type': 'function',
+                'function': {'name': tc['function']['name'], 'arguments': tc['function']['arguments']},
+            })
     tc_delta: dict[str, Any] = {'tool_calls': indexed}
     if include_role:
         tc_delta['role'] = 'assistant'
@@ -2296,7 +2307,10 @@ def make_handler(state: StrictProxyState):
                         + tool_summary
                     )
 
-            use_stream_anyof = is_stream and thinking_enabled
+            # Stream `anyOf` whenever the caller wants SSE (both Thinking ON and Thinking OFF)
+            # so thinking closes immediately, writer tools emit live preparation deltas, and
+            # Temporary Chat shows live progress while large files are being generated.
+            use_stream_anyof = is_stream and not is_schema_side_query
             anyof_messages = _append_system_addendum(messages, sys_add)
             anyof_payload: dict[str, Any] = {
                 'model': payload.get('model'),
@@ -2324,7 +2338,7 @@ def make_handler(state: StrictProxyState):
                     router_max = max(256, min(orig_max or 1024, 4096))
                 else:
                     eff_max = orig_max or 2048
-                    router_max = max(2048, min(eff_max, 8192)) if has_writer else max(512, min(eff_max, 1536))
+                    router_max = max(8192, min(eff_max, 16384)) if has_writer else max(512, min(eff_max, 1536))
                 anyof_payload['max_tokens'] = router_max
                 anyof_payload['temperature'] = 0
             anyof_payload.update(think_fields)
@@ -2412,12 +2426,18 @@ def make_handler(state: StrictProxyState):
             is_sse_resp = use_stream_anyof and (
                 'text/event-stream' in (resp_anyof.headers.get('Content-Type') or '').lower()
             )
+            prep_tc_id: str | None = None
+            prep_tool_name: str | None = None
             if is_sse_resp:
                 role_sent = False
+                thinking_done_sent = False
+                detected_tool_name: str | None = None
+                detected_file_path = ''
+                last_progress_emit = 0.0
                 content_parts: list[str] = []
                 reasoning_parts: list[str] = []
                 content_chars = 0
-                anyof_json_cap = 65536 if has_writer else 16384
+                anyof_json_cap = 262144 if has_writer else 16384
                 anyof_json_overflow = False
                 try:
                     for raw_line in resp_anyof:
@@ -2467,8 +2487,68 @@ def make_handler(state: StrictProxyState):
                                 self._write_client(f'data: {json.dumps(out_evt, ensure_ascii=False)}\n\n'.encode('utf8'))
                             c_piece = delta.get('content')
                             if isinstance(c_piece, str) and c_piece:
+                                # Signal exact moment `</think>` finished so UI stops the Thinking timer immediately.
+                                if reasoning_parts and not thinking_done_sent:
+                                    thinking_done_sent = True
+                                    _ensure_sse_headers()
+                                    self._write_client(b': veil-thinking-done\n\n')
                                 content_parts.append(c_piece)
                                 content_chars += len(c_piece)
+                                # Inspect early JSON head for tool name & file_path to emit live preparation/progress.
+                                if detected_tool_name is None and content_chars <= 512:
+                                    head_txt = ''.join(content_parts)
+                                    m_tool = ANYOF_FIRST_TOOL_RE.search(head_txt)
+                                    if m_tool:
+                                        cand = m_tool.group(1)
+                                        if cand in valid_names:
+                                            detected_tool_name = cand
+                                            # Emit real OpenAI SSE tool preparation delta for large file writers
+                                            # so Normal Chat immediately stops the Thinking timer & displays "Preparing…".
+                                            if cand.lower() in STREAMABLE_WRITER_TOOLS:
+                                                prep_tc_id = 'call_' + uuid.uuid4().hex[:12]
+                                                prep_tool_name = cand
+                                                _ensure_sse_headers()
+                                                p_delta: dict[str, Any] = {
+                                                    'tool_calls': [{
+                                                        'index': 0,
+                                                        'id': prep_tc_id,
+                                                        'type': 'function',
+                                                        'function': {'name': cand, 'arguments': ''},
+                                                    }],
+                                                }
+                                                if not role_sent:
+                                                    p_delta['role'] = 'assistant'
+                                                    role_sent = True
+                                                p_evt = {
+                                                    'id': stream_cid,
+                                                    'object': 'chat.completion.chunk',
+                                                    'created': stream_created,
+                                                    'model': model_name,
+                                                    'choices': [{'index': 0, 'delta': p_delta, 'finish_reason': None}],
+                                                }
+                                                self._write_client(f'data: {json.dumps(p_evt, ensure_ascii=False)}\n\n'.encode('utf8'))
+                                if detected_tool_name and not detected_file_path and content_chars <= 1024:
+                                    head_txt = ''.join(content_parts)
+                                    m_fp = ANYOF_FILEPATH_RE.search(head_txt)
+                                    if m_fp:
+                                        try:
+                                            detected_file_path = json.loads('"' + m_fp.group(1) + '"').replace('\\', '/')
+                                        except Exception:
+                                            detected_file_path = m_fp.group(1).replace('\\\\', '/')
+                                if detected_tool_name and (prep_tc_id is not None or content_chars >= 160):
+                                    now_t = time.monotonic()
+                                    if now_t - last_progress_emit >= 0.25:
+                                        last_progress_emit = now_t
+                                        _ensure_sse_headers()
+                                        prog = {
+                                            'id': prep_tc_id or '',
+                                            'name': detected_tool_name,
+                                            'filePath': detected_file_path,
+                                            'chars': content_chars,
+                                        }
+                                        self._write_client(
+                                            f': veil-tool-progress {json.dumps(prog, ensure_ascii=False)}\n\n'.encode('utf8')
+                                        )
                                 if content_chars > anyof_json_cap:
                                     anyof_json_overflow = True
                                     break
@@ -2560,16 +2640,17 @@ def make_handler(state: StrictProxyState):
                     return
                 state.inc('fallbacks')
                 if is_stream and headers_sent:
+                    keep_fb_tools = prep_tc_id is None
                     fb_payload = _make_post_thinking_reply_payload(
-                        payload, anyof_messages, all_reasoning, keep_tools=True,
+                        payload, anyof_messages, all_reasoning, keep_tools=keep_fb_tools,
                         trailing_system=True,
                     )
                     fb_alt = _make_post_thinking_reply_payload(
-                        payload, messages, all_reasoning, keep_tools=True,
+                        payload, messages, all_reasoning, keep_tools=keep_fb_tools,
                         trailing_system=False,
                     )
                     fb_retry_clean = _make_post_thinking_reply_payload(
-                        payload, messages, '', keep_tools=True,
+                        payload, messages, '', keep_tools=keep_fb_tools,
                         include_reasoning=False, trailing_system=False,
                     )
                     fb_bytes = json.dumps(fb_payload, ensure_ascii=False).encode('utf8')
@@ -2577,7 +2658,8 @@ def make_handler(state: StrictProxyState):
                     fb_retry_bytes = json.dumps(fb_retry_clean, ensure_ascii=False).encode('utf8')
                     return self._forward_raw(
                         'POST', self.path, fb_bytes, req_headers, True,
-                        recover_tools=tools, has_skill_split=has_skill_split,
+                        recover_tools=tools if keep_fb_tools else None,
+                        has_skill_split=has_skill_split,
                         headers_already_sent=True, sse_cid=stream_cid,
                         suppress_thinking=True,
                         echo_retry_body=fb_retry_bytes,
@@ -2642,6 +2724,10 @@ def make_handler(state: StrictProxyState):
 
             if tool_calls:
                 state.inc('anyof_calls')
+                matched_prep_id = None
+                if prep_tc_id and prep_tool_name and tool_calls[0]['function']['name'] == prep_tool_name:
+                    tool_calls[0]['id'] = prep_tc_id
+                    matched_prep_id = prep_tc_id
                 if is_stream:
                     try:
                         already_streamed_role = headers_sent
@@ -2651,10 +2737,11 @@ def make_handler(state: StrictProxyState):
                             tool_calls,
                             usage,
                             reasoning_content='' if already_streamed_role else all_reasoning,
-                            content=status_note,
+                            content='' if matched_prep_id else status_note,
                             cid=stream_cid,
                             created=stream_created,
                             include_role=not already_streamed_role,
+                            prepared_first_id=matched_prep_id,
                         )
                         self._write_client(data)
                     except _ClientDisconnected:

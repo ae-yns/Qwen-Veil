@@ -564,8 +564,19 @@ function showLocalTemporaryChat() {
 @keyframes qtc-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.85)}}
 #qtc-window .qtc-tool-status[data-state="awaiting"]{color:#f59e0b}
 #qtc-window .qtc-tool-status[data-state="awaiting"] .qtc-dot{background:#f59e0b}
+#qtc-window .qtc-tool-status[data-state="preparing"]{color:var(--agent-blue-300,#93c5fd)}
+#qtc-window .qtc-tool-status[data-state="preparing"] .qtc-dot{background:var(--agent-blue-300,#93c5fd)}
 #qtc-window .qtc-tool-status[data-state="done"]{color:#4ade80}
-#qtc-window .qtc-tool-status[data-state="error"],#qtc-window .qtc-tool-status[data-state="rejected"]{color:var(--destructive)}
+#qtc-window .qtc-tool-status[data-state="error"],#qtc-window .qtc-tool-status[data-state="rejected"],#qtc-window .qtc-tool-status[data-state="stopped"]{color:var(--destructive)}
+#qtc-window .qtc-tool-stop{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;margin-left:4px;border-radius:6px;border:1px solid color-mix(in srgb,var(--destructive,#ef4444) 48%,transparent);background:color-mix(in srgb,var(--destructive,#ef4444) 14%,transparent);color:var(--destructive,#ef4444);font:500 11.5px/1 var(--font-sans,system-ui,sans-serif);cursor:pointer;flex-shrink:0}
+#qtc-window .qtc-tool-stop:hover{background:var(--destructive,#ef4444);color:#fff}
+#qtc-window .qtc-tool-stop[hidden]{display:none}
+#qtc-window .qtc-bg-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 12px;margin-bottom:8px;border-radius:10px;border:1px solid color-mix(in srgb,#f59e0b 45%,var(--border));background:color-mix(in srgb,#f59e0b 10%,var(--background));font-size:12.5px;color:var(--foreground)}
+#qtc-window .qtc-bg-bar[hidden]{display:none}
+#qtc-window .qtc-bg-info{display:flex;align-items:center;gap:7px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#qtc-window .qtc-bg-kill{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 10px;border-radius:7px;border:1px solid color-mix(in srgb,var(--destructive,#ef4444) 55%,transparent);background:color-mix(in srgb,var(--destructive,#ef4444) 16%,transparent);color:var(--destructive,#ef4444);font:550 12px/1 var(--font-sans,system-ui,sans-serif);cursor:pointer;flex-shrink:0}
+#qtc-window .qtc-bg-kill:hover{background:var(--destructive,#ef4444);color:#fff}
+#qtc-window .qtc-compaction{display:inline-flex;align-items:center;gap:8px;width:fit-content;padding:5px 11px;border-radius:8px;border:1px solid var(--border);background:color-mix(in srgb,var(--secondary) 75%,transparent);color:var(--muted-foreground);font-size:12.5px}
 #qtc-window .qtc-tool-detail{border-top:1px solid var(--border);padding:10px 12px;display:flex;flex-direction:column;gap:8px;background:color-mix(in srgb,var(--background) 60%,transparent)}
 #qtc-window .qtc-tool-detail-lbl{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--muted-foreground)}
 #qtc-window .qtc-tool-pre{margin:0;padding:8px 10px;border-radius:7px;background:var(--secondary);font-family:var(--font-mono,ui-monospace,Consolas,monospace);font-size:12px;line-height:1.45;max-height:24vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;color:var(--foreground)}
@@ -693,6 +704,7 @@ function showLocalTemporaryChat() {
   queue: [],
   running: false,
   statusHint: '',
+  backgroundTasks: [],
   cancelArmed: false,
   clearArmed: false,
   stoppedExplicitly: false,
@@ -832,6 +844,37 @@ function showLocalTemporaryChat() {
  // Footer & Composer
  const footer = el('div', main, 'qtc-footer');
  const approvalDock = el('div', footer, 'qtc-approval-dock');
+ const bgBar = el('div', footer, 'qtc-bg-bar');
+ bgBar.hidden = true;
+ const bgInfo = el('span', bgBar, 'qtc-bg-info');
+ const bgKillBtn = el('button', bgBar, 'qtc-bg-kill', 'Terminate');
+ bgKillBtn.type = 'button';
+ const renderBgBar = () => {
+  const list = Array.isArray(state.backgroundTasks) ? state.backgroundTasks : [];
+  if (!list.length) {
+   bgBar.hidden = true;
+   return;
+  }
+  bgBar.hidden = false;
+  const first = list[0]?.name || 'Background command';
+  const label = list.length === 1
+   ? `Running in background: ${first}`
+   : `${list.length} background commands running (${first}…)`;
+  bgInfo.replaceChildren(el('span', null, 'qtc-dot'), el('span', null, '', label));
+ };
+ bgKillBtn.onclick = async () => {
+  bgKillBtn.disabled = true;
+  try {
+   await apiPost({ sessionId: state.sessionId, killTasks: true });
+   state.backgroundTasks = [];
+   renderBgBar();
+   showToast('Terminated running background command(s).');
+  } catch {
+   showToast('Could not terminate background command.');
+  } finally {
+   bgKillBtn.disabled = false;
+  }
+ };
  const streamBar = el('div', footer, 'qtc-stream-bar');
  streamBar.hidden = true;
  const streamSpin = el('span', streamBar, 'qtc-stream-spin', '⠋');
@@ -1104,6 +1147,7 @@ function showLocalTemporaryChat() {
   sendBtn.hidden = false;
   sendBtn.classList.remove('qtc-send-stop', 'qtc-send-armed');
   if (state.running && !hasDraft) {
+   stopBtn.hidden = true;
    sendBtn.disabled = false;
    if (state.cancelArmed) {
     sendBtn.classList.add('qtc-send-armed');
@@ -1112,16 +1156,18 @@ function showLocalTemporaryChat() {
     sendBtn.replaceChildren(el('span', null, '', 'Esc'));
    } else {
     sendBtn.classList.add('qtc-send-stop');
-    sendBtn.title = 'Stop response (Esc twice)';
+    sendBtn.title = 'Stop response / running command (Esc twice)';
     sendBtn.setAttribute('aria-label', 'Stop response');
     sendBtn.replaceChildren(ICONS.stop());
    }
   } else if (state.running && hasDraft) {
+   stopBtn.hidden = false;
    sendBtn.disabled = false;
    sendBtn.title = 'Queue message (Enter)';
    sendBtn.setAttribute('aria-label', 'Queue message');
    sendBtn.replaceChildren(ICONS.upArrow());
   } else {
+   stopBtn.hidden = true;
    sendBtn.disabled = !hasDraft;
    sendBtn.title = 'Send (Enter)';
    sendBtn.setAttribute('aria-label', 'Send');
@@ -1930,6 +1976,8 @@ function showLocalTemporaryChat() {
   state.queue.length = 0;
   state.running = false;
   state.statusHint = '';
+  state.backgroundTasks = [];
+  renderBgBar();
   state.stoppedExplicitly = false;
   disarmKeys();
   stopStreamBar();
@@ -1969,6 +2017,7 @@ function showLocalTemporaryChat() {
   thread.replaceChildren();
   d.remove();
   side.removeEventListener('click', leave, true);
+  document.removeEventListener('keydown', onGlobalKeyDown, true);
   document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== sheet);
   getQwenBrowserPermListeners().delete(onBravePermChange);
   window.removeEventListener('pagehide', onPageHide);
@@ -2145,23 +2194,28 @@ ${existing}` : existing) : (item.text || '');
   el('div', queueDock, 'qtc-q-hint', 'Press ↑ to edit the latest queued message · Esc to clear queue');
  };
 
- // Stop only (without destroying the temporary session)
+ // Stop active response or running command (without destroying the temporary session)
  let activeTurnSeq = 0;
- const stopRunning = async () => {
+ let activeMarkToolsStopped = null;
+ const stopRunning = async (force = false) => {
   if (!state.running) return;
   state.stoppedExplicitly = true;
   disarmKeys();
   dismissApproval();
-  try { await apiPost({ sessionId: state.sessionId, interrupt: true }); } catch {}
-  if (state.abortController) state.abortController.abort();
+  try { activeMarkToolsStopped?.(); } catch {}
+  const ac = state.abortController;
+  if (ac) ac.abort();
+  try { await apiPost({ sessionId: state.sessionId, interrupt: true, force: force === true }); } catch {}
  };
- stopBtn.onclick = () => void stopRunning();
- streamCancelBtn.onclick = () => { void stopRunning(); input.focus(); };
+ stopBtn.onclick = () => void stopRunning(true);
+ streamCancelBtn.onclick = () => { void stopRunning(true); input.focus(); };
 
- // Shift+Tab cycles approval modes & Esc mirrors normal Qwen priority (popover/approval -> clear queue -> arm clear draft -> arm double-Esc cancel)
- d.addEventListener('keydown', (ev) => {
-  ev.stopPropagation();
-  if (ev.key === 'Tab' && ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+ // Shift+Tab cycles approval modes & Esc mirrors normal Qwen priority (attached to document so focus never breaks Esc cancel!)
+ const onGlobalKeyDown = (ev) => {
+  if (!d.isConnected) return;
+  const inside = d.contains(ev.target);
+  if (inside) ev.stopPropagation();
+  if (inside && ev.key === 'Tab' && ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
    ev.preventDefault();
    disarmKeys();
    const curId = state.approval === 'plan' ? (state.execApproval || 'default') : state.approval;
@@ -2172,7 +2226,7 @@ ${existing}` : existing) : (item.text || '');
    return;
   }
   if (ev.key !== 'Escape') {
-   disarmKeys();
+   if (inside) disarmKeys();
    return;
   }
   if (ev.defaultPrevented || ev.isComposing || activePopover || activeApproval) return;
@@ -2185,7 +2239,7 @@ ${existing}` : existing) : (item.text || '');
    return;
   }
   const hasDraft = Boolean(input.value.trim() || state.attachments.length > 0);
-  if (hasDraft) {
+  if (inside && hasDraft) {
    ev.preventDefault();
    if (state.clearArmed) {
     input.value = '';
@@ -2201,12 +2255,13 @@ ${existing}` : existing) : (item.text || '');
   if (state.running) {
    ev.preventDefault();
    if (state.cancelArmed) {
-    void stopRunning();
+    void stopRunning(true);
    } else {
     armKey('cancel', 2000);
    }
   }
- });
+ };
+ document.addEventListener('keydown', onGlobalKeyDown, true);
 
  // Run an actual turn (called immediately when idle, on auto-drain from queue, or on explicit "Send now")
  const runTurn = async (text, sentAttachments, { interruptPrevious = false } = {}) => {
@@ -2260,11 +2315,27 @@ ${existing}` : existing) : (item.text || '');
   const turnStart = performance.now();
   let curThink = null;
   let curAnswer = null;
+  let curCompaction = null;
+  let prepPlaceholderCard = null;
   let fullAnswerText = '';
   let turnUsage = null;
   let turnModel = state.model;
   const toolCards = new Map();
   const completedTools = [];
+
+  const markActiveToolsStopped = () => {
+   for (const tc of toolCards.values()) {
+    const st = tc.statusSpan.getAttribute('data-state');
+    if (st === 'running' || st === 'preparing' || st === 'awaiting') {
+     tc.setStatus('stopped', 'Stopped');
+    }
+   }
+   if (curCompaction && curCompaction.active) {
+    curCompaction.active = false;
+    curCompaction.el.replaceChildren(el('span', null, '', 'Compaction stopped'));
+   }
+  };
+  activeMarkToolsStopped = markActiveToolsStopped;
 
   const shouldStick = () => scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 120;
   const scrollDown = () => { scroll.scrollTop = scroll.scrollHeight; };
@@ -2309,6 +2380,17 @@ ${existing}` : existing) : (item.text || '');
 
   const getOrCreateToolCard = (id, name, initialInput) => {
    let tc = toolCards.get(id);
+   if (!tc && prepPlaceholderCard && prepPlaceholderCard.name === name && !prepPlaceholderCard.boundId) {
+    tc = prepPlaceholderCard;
+    prepPlaceholderCard = null;
+    tc.boundId = true;
+    toolCards.delete(tc.id);
+    tc.id = id;
+    toolCards.set(id, tc);
+    tc.updateMeta(name, initialInput);
+    tc.setStatus('running', 'Running…');
+    return tc;
+   }
    if (tc) return tc;
    closeActiveThinking();
    if (curAnswer) { curAnswer.flush(); curAnswer = null; }
@@ -2321,6 +2403,14 @@ ${existing}` : existing) : (item.text || '');
    const statusSpan = el('span', hdr, 'qtc-tool-status');
    statusSpan.setAttribute('data-state', 'running');
    statusSpan.append(el('span', null, 'qtc-dot'), el('span', null, '', 'Running…'));
+   const killBtn = el('button', hdr, 'qtc-tool-stop', 'Stop');
+   killBtn.type = 'button';
+   killBtn.title = 'Terminate this running command/task';
+   killBtn.onclick = (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    void stopRunning(true);
+   };
    const chev = el('span', hdr, 'qtc-think-chev');
    chev.append(ICONS.chevronRight());
 
@@ -2338,8 +2428,8 @@ ${existing}` : existing) : (item.text || '');
    };
 
    tc = {
-    id, name, start: performance.now(), rawJson: '', inputObj: initialInput || null,
-    card, iconSpan, titleSpan, subSpan, statusSpan, detail, inPre, outLbl, outPre,
+    id, name, boundId: true, start: performance.now(), rawJson: '', inputObj: initialInput || null,
+    card, iconSpan, titleSpan, subSpan, statusSpan, killBtn, detail, inPre, outLbl, outPre,
     updateMeta(n, inp) {
      if (n) tc.name = n;
      if (inp && typeof inp === 'object') tc.inputObj = inp;
@@ -2353,7 +2443,8 @@ ${existing}` : existing) : (item.text || '');
     },
     setStatus(st, text) {
      statusSpan.setAttribute('data-state', st);
-     if (st === 'running' || st === 'awaiting') {
+     killBtn.hidden = !(st === 'running' || st === 'preparing');
+     if (st === 'running' || st === 'awaiting' || st === 'preparing') {
       statusSpan.replaceChildren(el('span', null, 'qtc-dot'), el('span', null, '', text));
      } else {
       statusSpan.replaceChildren(el('span', null, '', text));
@@ -2417,6 +2508,49 @@ ${existing}` : existing) : (item.text || '');
       renderStreamBar();
       return;
      }
+     if (ev.compaction) {
+      closeActiveThinking();
+      const info = ev.compaction;
+      if (info.active) {
+       if (!curCompaction || !curCompaction.active) {
+        const box = el('div', turnEl, 'qtc-compaction');
+        curCompaction = { el: box, start: performance.now(), active: true };
+       }
+       const estTok = Math.floor((Number(info.chars) || 0) / 4);
+       const lbl = estTok > 0
+        ? `Compacting conversation context… (~${estTok.toLocaleString()} tokens)`
+        : 'Compacting conversation context…';
+       curCompaction.el.replaceChildren(el('span', null, 'qtc-dot'), el('span', null, '', lbl));
+      } else if (curCompaction && curCompaction.active) {
+       curCompaction.active = false;
+       const secs = Math.max(1, Math.round((performance.now() - curCompaction.start) / 1000));
+       curCompaction.el.replaceChildren(el('span', null, '', `Compacted conversation context · ${fmtDuration(secs)}`));
+      }
+      return;
+     }
+     if (Array.isArray(ev.backgroundTasks)) {
+      state.backgroundTasks = ev.backgroundTasks;
+      renderBgBar();
+      return;
+     }
+     if (ev.toolPreparing) {
+      closeActiveThinking();
+      const p = ev.toolPreparing;
+      const cid = p.id || ('prep_' + p.name);
+      const inp = p.filePath ? { file_path: p.filePath } : null;
+      const tc = getOrCreateToolCard(cid, p.name, inp);
+      if (!p.id) { tc.boundId = false; prepPlaceholderCard = tc; }
+      if (inp) tc.updateMeta(p.name, inp);
+      const verb = /^(write_file|edit|create_file|notebook_edit)$/i.test(p.name) ? 'Writing' : 'Preparing';
+      const ch = Number(p.chars) || 0;
+      tc.setStatus('preparing', ch > 0 ? `${verb}… ${ch.toLocaleString()} chars` : `${verb}…`);
+      return;
+     }
+     if (ev.stopped) {
+      state.stoppedExplicitly = true;
+      markActiveToolsStopped();
+      return;
+     }
      if (ev.error) throw Error(ev.error);
      if (ev.session) {
       state.sessionId = ev.session;
@@ -2448,7 +2582,12 @@ ${existing}` : existing) : (item.text || '');
       return;
      }
      if (ev.toolStart) {
-      getOrCreateToolCard(ev.toolStart.id, ev.toolStart.name, ev.toolStart.input);
+      const tc = getOrCreateToolCard(ev.toolStart.id, ev.toolStart.name, ev.toolStart.input);
+      if (tc.statusSpan.getAttribute('data-state') === 'preparing') {
+       tc.start = performance.now();
+       tc.updateMeta(ev.toolStart.name, ev.toolStart.input);
+       tc.setStatus('running', 'Running…');
+      }
       return;
      }
      if (ev.toolInput) {
@@ -2559,13 +2698,16 @@ ${existing}` : existing) : (item.text || '');
     if (stick) scrollDown();
    }
    if (buf.trim()) handleEventLine(buf);
-   saveTurn.stopped=controller.signal.aborted;
+   saveTurn.stopped=controller.signal.aborted||state.stoppedExplicitly;
 
    closeActiveThinking();
    if (curAnswer) curAnswer.flush();
    if (mySeq === activeTurnSeq) dismissApproval();
 
-   if (fullAnswerText) {
+   if (state.stoppedExplicitly && !controller.signal.aborted) {
+    markActiveToolsStopped();
+    el('div', turnEl, 'qtc-meta-note', 'Stopped.');
+   } else if (fullAnswerText) {
     state.history.push(
      { role: 'user', content: text || '[Attached files]' },
      { role: 'assistant', content: fullAnswerText }
@@ -2591,7 +2733,8 @@ ${existing}` : existing) : (item.text || '');
    if (curAnswer) curAnswer.flush();
    if (mySeq === activeTurnSeq) dismissApproval();
    if (!d.isConnected) return;
-   if (controller.signal.aborted) {
+   if (controller.signal.aborted || state.stoppedExplicitly) {
+    markActiveToolsStopped();
     const partialParts = [];
     if (completedTools.length) partialParts.push('[Completed tools before interrupt: ' + completedTools.join(' | ') + ']');
     if (fullAnswerText) partialParts.push(fullAnswerText);
@@ -2609,6 +2752,7 @@ ${existing}` : existing) : (item.text || '');
    }
   } finally {
    if (mySeq === activeTurnSeq) {
+    activeMarkToolsStopped = null;
     const autoNext = d.isConnected && !controller.signal.aborted && !state.stoppedExplicitly && !turnFailed && state.queue.length > 0;
     state.running = false;
     state.statusHint = '';
@@ -2652,7 +2796,7 @@ ${existing}` : existing) : (item.text || '');
  sendBtn.onclick = () => {
   const hasDraft = Boolean(input.value.trim() || state.attachments.length > 0);
   if (state.running && !hasDraft) {
-   void stopRunning();
+   void stopRunning(true);
    return;
   }
   submit();

@@ -176,13 +176,17 @@ const ensureQtcEffortRelay = async () => {
      } catch {}
     }
     let clearedHint = false;
+    let compChars = 0;
+    let lastCompEmit = 0;
     const clearCompactionHint = () => {
      if (!isCompaction || clearedHint) return;
      clearedHint = true;
      try { entry.onStatusHint?.(''); } catch {}
+     try { entry.onCompaction?.({ active: false, chars: compChars }); } catch {}
     };
     if (isCompaction) {
      try { entry.onStatusHint?.('Compacting conversation context…'); } catch {}
+     try { entry.onCompaction?.({ active: true, chars: 0 }); } catch {}
     }
     const headers = {};
     for (const [k, v] of Object.entries(req.headers)) {
@@ -205,6 +209,44 @@ const ensureQtcEffortRelay = async () => {
      delete resHeaders['transfer-encoding'];
      delete resHeaders.connection;
      res.writeHead(upRes.statusCode || 502, resHeaders);
+     const ct = String(upRes.headers['content-type'] || '').toLowerCase();
+     if (isChat && ct.includes('text/event-stream')) {
+      let sseBuf = '';
+      upRes.on('data', (chunk) => {
+       sseBuf += chunk.toString('utf8');
+       const lines = sseBuf.split('\n');
+       sseBuf = lines.pop() || '';
+       for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (line === ': veil-thinking-done') {
+         try { entry.onThinkingDone?.(); } catch {}
+        } else if (line.startsWith(': veil-tool-progress ')) {
+         try {
+          const prog = JSON.parse(line.slice(21));
+          entry.onToolProgress?.(prog);
+         } catch {}
+        } else if (isCompaction && line.startsWith('data:')) {
+         const dStr = line.slice(5).trim();
+         if (dStr && dStr !== '[DONE]') {
+          try {
+           const ev = JSON.parse(dStr);
+           const dl = ev?.choices?.[0]?.delta;
+           const c = typeof dl?.content === 'string' ? dl.content : '';
+           if (c) {
+            compChars += c.length;
+            const now = Date.now();
+            if (now - lastCompEmit >= 300) {
+             lastCompEmit = now;
+             try { entry.onCompaction?.({ active: true, chars: compChars }); } catch {}
+            }
+           }
+          } catch {}
+         }
+        }
+       }
+      });
+     }
      upRes.once('end', clearCompactionHint);
      upRes.once('close', clearCompactionHint);
      upRes.once('error', clearCompactionHint);
@@ -297,6 +339,82 @@ const QTC_MODES = ['default', 'auto-edit', 'auto', 'yolo', 'plan'];
 const QTC_EFFORTS = ['off', 'low', 'high', 'xhigh'];
 const QTC_ALLOWED_IMG_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 
+const qtcKillProcessTree = async (pid) => {
+ const n = Number(pid);
+ if (!Number.isInteger(n) || n <= 0) return false;
+ const cpK = await import('node:child_process');
+ if (process.platform === 'win32') {
+  const tk = (process.env.SystemRoot || 'C:\\Windows') + '\\System32\\taskkill.exe';
+  return new Promise((resolve) => {
+   cpK.execFile(tk, ['/F', '/T', '/PID', String(n)], { windowsHide: true, timeout: 5000 }, (err) => {
+    if (err) { try { process.kill(n, 'SIGKILL'); } catch {} }
+    resolve(!err);
+   });
+  });
+ }
+ try { process.kill(-n, 'SIGKILL'); return true; } catch {}
+ try { process.kill(n, 'SIGKILL'); return true; } catch { return false; }
+};
+
+const qtcListChildProcesses = async (parentPid) => {
+ const n = Number(parentPid);
+ if (!Number.isInteger(n) || n <= 0) return [];
+ const cpK = await import('node:child_process');
+ if (process.platform === 'win32') {
+  return new Promise((resolve) => {
+   // On Windows, cli-entry.js -> cli.js may relaunch 1-2 times with `--expose-gc`
+   // and Windows attaches `conhost.exe` / `OpenConsole.exe`. Walk past ALL internal
+   // CLI wrapper/relaunch ancestors via BFS so we ONLY list/terminate actual user
+   // commands & background tasks, never the CLI session itself!
+   const ps = [
+    '$all = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId, ParentProcessId, Name, CommandLine',
+    '$q = New-Object System.Collections.Queue',
+    `$q.Enqueue([int]${n})`,
+    '$seen = @{}',
+    '$tasks = @()',
+    'while ($q.Count -gt 0) {',
+    '  $cur = $q.Dequeue()',
+    '  if ($seen.ContainsKey($cur)) { continue }',
+    '  $seen[$cur] = $true',
+    '  foreach ($c in ($all | Where-Object { $_.ParentProcessId -eq $cur })) {',
+    '    if ($c.Name -match "^(conhost|openconsole)\\.exe$") { continue }',
+    '    if (($c.Name -ieq "node.exe") -and ($c.CommandLine -match "--expose-gc") -and ($c.CommandLine -match "qwen-code|cli\\.js|cli-entry\\.js")) {',
+    '      $q.Enqueue([int]$c.ProcessId)',
+    '    } else {',
+    '      $tasks += $c',
+    '    }',
+    '  }',
+    '}',
+    'if ($tasks.Count -gt 0) { $tasks | Select-Object ProcessId, Name, CommandLine | ConvertTo-Json -Compress }',
+   ].join('\n');
+   const enc = Buffer.from(ps, 'utf16le').toString('base64');
+   cpK.execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc], { windowsHide: true, timeout: 4500, maxBuffer: 2 * 1024 * 1024 }, (err, out) => {
+    if (err || !out || !out.trim()) return resolve([]);
+    try {
+     const raw = JSON.parse(out.trim());
+     const arr = Array.isArray(raw) ? raw : [raw];
+     resolve(arr.filter((x) => Number(x?.ProcessId) > 0).map((x) => ({
+      pid: Number(x.ProcessId),
+      name: String(x.Name || 'process'),
+      command: String(x.CommandLine || '').replace(/\s+/g, ' ').trim().slice(0, 140),
+     })));
+    } catch { resolve([]); }
+   });
+  });
+ }
+ return [];
+};
+
+const qtcKillChildProcesses = async (parentPid) => {
+ const children = await qtcListChildProcesses(parentPid);
+ let killed = 0;
+ for (const ch of children) {
+  await qtcKillProcessTree(ch.pid);
+  killed += 1;
+ }
+ return killed;
+};
+
 const destroyTemporarySession = async (sessionId) => {
  pendingSessionOverrides.delete(sessionId);
  const s = temporarySessions.get(sessionId);
@@ -316,7 +434,9 @@ const destroyTemporarySession = async (sessionId) => {
   try { turn.end(); } catch {}
  }
  if (s.runner && s.runner.exitCode === null) {
+  const rpid = s.runner.pid;
   try { s.runner.stdin.end(); } catch {}
+  if (rpid) await qtcKillProcessTree(rpid);
   try { s.runner.kill(); } catch {}
   await new Promise((r) => setTimeout(r, 150));
  }
@@ -716,23 +836,41 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
   return res.json({ ok: true, cwd: resolved, name: pathP.basename(resolved) || resolved });
  }
 
- // 4. Interrupt active turn without destroying the temporary chat session
+ // 4. Interrupt active turn (and optionally force-kill running child commands) without destroying the temporary chat session
  if (body.interrupt === true) {
   const s = typeof body.sessionId === 'string' ? temporarySessions.get(body.sessionId) : null;
-  if (!s) return res.json({ ok: true });
+  if (!s) return res.json({ ok: true, killed: 0 });
   for (const [id, entry] of [...pendingTemporaryActions.entries()]) {
    if (entry.sessionId === s.id) {
     pendingTemporaryActions.delete(id);
     entry.resolve({ allow: false, reason: 'interrupted' });
    }
   }
+  s.inThinkingBlock = false;
   if (s.activeTurn) {
    const prev = s.activeTurn;
    s.activeTurn = null;
+   try { prev.emit({ stopped: true }); } catch {}
    try { prev.end(); } catch {}
   }
-  s.startInterruptDrain();
-  return res.json({ ok: true });
+  s.startInterruptDrain(body.force === true);
+  let killed = 0;
+  if (body.force === true && s.runner?.pid) {
+   killed = await qtcKillChildProcesses(s.runner.pid);
+  }
+  return res.json({ ok: true, killed });
+ }
+
+ // 4b. Terminate all running child/background commands spawned by this Temporary Chat session (keeps chat & history intact!)
+ if (body.killTasks === true) {
+  const s = typeof body.sessionId === 'string' ? temporarySessions.get(body.sessionId) : null;
+  if (!s || !s.runner?.pid) return res.json({ ok: true, killed: 0, backgroundTasks: [] });
+  const killed = await qtcKillChildProcesses(s.runner.pid);
+  s.backgroundTasks?.clear?.();
+  if (s.activeTurn) {
+   try { s.activeTurn.emit({ backgroundTasks: [] }); } catch {}
+  }
+  return res.json({ ok: true, killed, backgroundTasks: [] });
  }
 
  // 5. Explicitly close & wipe volatile session
@@ -1501,6 +1639,18 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     usesStrictProxy,
     getEffort: () => (session ? session.effort : (pendingSessionOverrides.get(sessionId)?.effort ?? startEffort)),
     onStatusHint: (msg) => { if (session?.activeTurn) session.activeTurn.emit({ statusHint: msg }); },
+    onCompaction: (info) => { if (session?.activeTurn) session.activeTurn.emit({ compaction: info }); },
+    onThinkingDone: () => {
+     if (session && session.inThinkingBlock) {
+      session.inThinkingBlock = false;
+      if (session.activeTurn) session.activeTurn.emit({ thinkingStop: true });
+     }
+    },
+    onToolProgress: (prog) => {
+     if (session?.activeTurn && prog && typeof prog.name === 'string') {
+      session.activeTurn.emit({ toolPreparing: prog });
+     }
+    },
    };
    qtcRelaySessions.set(relayToken, relayEntry);
 
@@ -1679,32 +1829,48 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     turnEffort: initEff,
     inThinkingBlock: false,
     approvalMode: initApp,
+    backgroundTasks: new Map(),
     needsRestart: false,
     runnerBusy: false,
     drainingInterrupt: false,
     onInterruptDrained: null,
     interruptDrainPromise: null,
-    startInterruptDrain() {
-     if (this.drainingInterrupt && this.interruptDrainPromise) return this.interruptDrainPromise;
-     if (!this.runnerBusy) return Promise.resolve(true);
+    startInterruptDrain(forceNow = false) {
+     if (this.drainingInterrupt && this.interruptDrainPromise) {
+      if (forceNow && this.runner?.pid) void qtcKillChildProcesses(this.runner.pid);
+      return this.interruptDrainPromise;
+     }
+     if (!this.runnerBusy) {
+      if (forceNow && this.runner?.pid) void qtcKillChildProcesses(this.runner.pid);
+      return Promise.resolve(true);
+     }
      this.drainingInterrupt = true;
      this.interruptDrainPromise = new Promise((resolveDrain) => {
-      const t = setTimeout(() => {
+      const escalateTimer = setTimeout(() => {
+       if (this.drainingInterrupt && this.runner?.pid) {
+        void qtcKillChildProcesses(this.runner.pid);
+       }
+      }, 2500);
+      const hardTimer = setTimeout(() => {
        if (this.drainingInterrupt) {
         this.drainingInterrupt = false;
         this.runnerBusy = false;
+        this.needsRestart = true;
         this.onInterruptDrained = null;
         this.interruptDrainPromise = null;
+        if (this.runner?.pid) void qtcKillProcessTree(this.runner.pid);
         resolveDrain(false);
        }
-      }, 10000);
+      }, 6500);
       this.onInterruptDrained = (ok) => {
-       clearTimeout(t);
+       clearTimeout(escalateTimer);
+       clearTimeout(hardTimer);
        this.interruptDrainPromise = null;
        resolveDrain(ok);
       };
      });
      this.send({ type: 'control_request', request_id: 'int-' + Date.now(), request: { subtype: 'interrupt' } });
+     if (forceNow && this.runner?.pid) void qtcKillChildProcesses(this.runner.pid);
      return this.interruptDrainPromise;
     },
 
@@ -2039,6 +2205,17 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
      return;
     }
 
+    if (m.type === 'system') {
+     if (m.subtype === 'task_started' && m.task_id) {
+      session.backgroundTasks.set(String(m.task_id), { id: String(m.task_id), name: String(m.description || m.tool_name || 'Background task') });
+      if (turn) turn.emit({ backgroundTasks: [...session.backgroundTasks.values()] });
+     } else if (m.subtype === 'task_notification' && m.task_id) {
+      if (m.status && m.status !== 'running') session.backgroundTasks.delete(String(m.task_id));
+      if (turn) turn.emit({ backgroundTasks: [...session.backgroundTasks.values()] });
+     }
+     return;
+    }
+
     if (m.type === 'result') {
      const u = m.usage ? { inputTokens: m.usage.input_tokens || 0, outputTokens: m.usage.output_tokens || 0, cacheReadTokens: m.usage.cache_read_input_tokens || 0, totalTokens: m.usage.total_tokens || 0 } : null;
      if (!turn.hasText && m.result && !m.is_error) {
@@ -2053,10 +2230,20 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
       : '';
      session.runnerBusy = false;
      session.inThinkingBlock = false;
-     turn.emit({ result: { isError: Boolean(m.is_error), text: m.result || errDetail || errLines || '', usage: u, durationMs: m.duration_ms || null }, done: true });
-     session.activeTurn = null;
-     turn.end();
-     if (!m.is_error) void notifyTurnCompleteQ();
+     void (async () => {
+      try {
+       const liveChildren = session.runner?.pid ? await qtcListChildProcesses(session.runner.pid) : [];
+       const bgList = liveChildren.map((c) => ({ id: 'pid_' + c.pid, pid: c.pid, name: c.command || c.name }));
+       for (const bt of session.backgroundTasks.values()) {
+        if (!bgList.some((x) => x.id === bt.id)) bgList.push(bt);
+       }
+       turn.emit({ backgroundTasks: bgList });
+      } catch {}
+      turn.emit({ result: { isError: Boolean(m.is_error), text: m.result || errDetail || errLines || '', usage: u, durationMs: m.duration_ms || null }, done: true });
+      if (session.activeTurn === turn) session.activeTurn = null;
+      turn.end();
+      if (!m.is_error) void notifyTurnCompleteQ();
+     })();
     }
    });
 
