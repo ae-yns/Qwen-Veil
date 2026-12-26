@@ -1238,10 +1238,14 @@ def _verify_staged(
                 raise ValueError(f'Unexpected {evt} hook path in staging')
         if not (q / 'qwen-alert-chime.wav').is_file():
             raise ValueError('Missing qwen-alert-chime.wav in staging')
-        hooks_rel = next((fp.path for fp in (plan.files if plan else []) if fp.role == 'chunk-hooks'), 'lib/chunks/chunk-2YUZS2JD.js')
-        hk_js = (stage / 'App/qwen-code' / hooks_rel).read_text('utf8')
-        if 'windowsHide:true' not in hk_js and 'windowsHide: true' not in hk_js:
-            raise ValueError('Hook windowsHide patch check failed in staging')
+        hooks_rels = [
+            fp.path for fp in (plan.files if plan else [])
+            if fp.role in ('chunk-hooks', 'chunk-hooks-launcher', 'chunk-hooks-supervisor')
+        ] or ['lib/chunks/chunk-2YUZS2JD.js']
+        for hooks_rel in hooks_rels:
+            hk_js = (stage / 'App/qwen-code' / hooks_rel).read_text('utf8')
+            if 'windowsHide:true' not in hk_js and 'windowsHide: true' not in hk_js:
+                raise ValueError(f'Hook windowsHide patch check failed in staging ({hooks_rel})')
     html = (stage / 'App/qwen-code/lib/web-shell/index.html').read_text('utf8')
     if '<title>Qwen Veil</title>' not in html or '?veil=1' not in html:
         raise ValueError('index.html branding/cache-bust patch check failed in staging')

@@ -298,7 +298,7 @@ def _resolve_acp_agent(data: bytes) -> list[ResolvedEdit]:
     return edits
 
 
-def _resolve_chunk_hooks(data: bytes, warnings: list[str]) -> list[ResolvedEdit]:
+def _resolve_chunk_hooks_launcher(data: bytes, warnings: list[str]) -> list[ResolvedEdit]:
     edits: list[ResolvedEdit] = []
 
     # 1) Inherit-stdio hook launcher spawn
@@ -320,6 +320,12 @@ def _resolve_chunk_hooks(data: bytes, warnings: list[str]) -> list[ResolvedEdit]
         warnings.append('chunk-hooks:spawn_inherit already sets windowsHide: true upstream; skipped.')
     else:
         raise _AnchorError(f'chunk-hooks:spawn_inherit: expected 1 match, found {len(m0_hits)}')
+
+    return edits
+
+
+def _resolve_chunk_hooks_supervisor(data: bytes, warnings: list[str]) -> list[ResolvedEdit]:
+    edits: list[ResolvedEdit] = []
 
     # 2) Detached helper hook spawn inside SURVIVING_HOOK_SUPERVISOR_SOURCE
     m1_hits = list(re.finditer(rb"(?P<ind>[ \t]*)detached:\s*process\.platform\s*!==\s*'win32',(?P<nl>\r?\n)(?P<endind>[ \t]*)\}\);", data))
@@ -363,6 +369,12 @@ def _resolve_chunk_hooks(data: bytes, warnings: list[str]) -> list[ResolvedEdit]
     return edits
 
 
+def _resolve_chunk_hooks(data: bytes, warnings: list[str]) -> list[ResolvedEdit]:
+    edits = _resolve_chunk_hooks_launcher(data, warnings) + _resolve_chunk_hooks_supervisor(data, warnings)
+    edits.sort(key=lambda e: e.offset)
+    return edits
+
+
 def _resolve_chunk_attachments(data: bytes) -> list[ResolvedEdit]:
     m0 = _unique_match(
         rb'let initialParts=normalizePartList\(preparedReferences\?\.parts\?\?initialPartList\);',
@@ -383,8 +395,7 @@ def _resolve_chunk_attachments(data: bytes) -> list[ResolvedEdit]:
 
 def _resolve_chunk_permissions(data: bytes) -> list[ResolvedEdit]:
     m0 = _unique_match(
-        rb'const resolution=await this\.mediator\.request\(record,this\.permissionTimeoutMs\);'
-        rb'return resolutionToAcpResponse\(resolution\)',
+        rb'const resolution=await this\.mediator\.request\(record,this\.permissionTimeoutMs\);',
         data,
         'chunk-permissions:dual_review_hook',
     )
@@ -399,12 +410,12 @@ def _resolve_chunk_permissions(data: bytes) -> list[ResolvedEdit]:
             m0.start(),
             m0.end() - m0.start(),
             'const waiting=this.mediator.request(record,this.permissionTimeoutMs);\n'
-            'let stopPopup;\n'
+            'let stopPopup,resolution;\n'
             'try{\n'
             ' if(!appClientId&&!backgroundWorkflowApproval&&!backgroundTurn&&!goalTurnId) {\n'
             '  try{stopPopup=qLocalPendingPopup(this.mediator,record,entry,params.toolCall,options)}catch{}\n'
             ' }\n'
-            ' return resolutionToAcpResponse(await waiting)\n'
+            ' resolution=await waiting;\n'
             '}finally{stopPopup?.()}',
         ),
         ResolvedEdit(
@@ -1052,15 +1063,36 @@ def plan_patches(
         except _AnchorError as exc:
             errors.append(f'[alerts] {exc}')
 
+        hook_launcher: tuple[str, list[ResolvedEdit]] | None = None
+        hook_supervisor: tuple[str, list[ResolvedEdit]] | None = None
         try:
-            k, data = _find_unique_chunk(
+            k_l, data_l = _find_unique_chunk(
                 chunks,
-                'chunk-hooks',
-                lambda b: b'SURVIVING_HOOK_SUPERVISOR_SOURCE' in b and b'QWEN_HOOK_COMMAND_ENV' in b,
+                'chunk-hooks-launcher',
+                lambda b: b'QWEN_HOOK_COMMAND_ENV' in b,
             )
-            resolved_files.append(ResolvedFilePatch('chunk-hooks', k, _resolve_chunk_hooks(data, warnings)))
+            hook_launcher = (k_l, _resolve_chunk_hooks_launcher(data_l, warnings))
         except _AnchorError as exc:
             errors.append(f'[alerts] {exc}')
+
+        try:
+            k_s, data_s = _find_unique_chunk(
+                chunks,
+                'chunk-hooks-supervisor',
+                lambda b: b'SURVIVING_HOOK_SUPERVISOR_SOURCE' in b,
+            )
+            hook_supervisor = (k_s, _resolve_chunk_hooks_supervisor(data_s, warnings))
+        except _AnchorError as exc:
+            errors.append(f'[alerts] {exc}')
+
+        if hook_launcher and hook_supervisor and hook_launcher[0] == hook_supervisor[0]:
+            merged = sorted(hook_launcher[1] + hook_supervisor[1], key=lambda e: e.offset)
+            resolved_files.append(ResolvedFilePatch('chunk-hooks', hook_launcher[0], merged))
+        else:
+            if hook_launcher:
+                resolved_files.append(ResolvedFilePatch('chunk-hooks-launcher', hook_launcher[0], hook_launcher[1]))
+            if hook_supervisor:
+                resolved_files.append(ResolvedFilePatch('chunk-hooks-supervisor', hook_supervisor[0], hook_supervisor[1]))
 
     return PatchPlan(
         runtime_version=meta['version'] or 'unknown',
