@@ -39,7 +39,7 @@ from typing import Any
 
 MAX_PARALLEL_CALLS = 4
 SHELL_TOOL_NAMES = {'run_shell_command', 'shell', 'bash', 'execute_command', 'execute'}
-SAFE_PARALLEL_TOOLS = {'read_file', 'write_file', 'glob', 'grep', 'list_directory', 'ls'}
+SAFE_PARALLEL_TOOLS = {'read_file', 'write_file', 'glob', 'grep', 'grep_search', 'list_directory', 'ls', 'search_memory'}
 RICH_DESC_TOOLS = SHELL_TOOL_NAMES | {'edit', 'write_file', 'read_file', 'grep_search', 'glob', 'ask_user_question'}
 CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
@@ -557,7 +557,7 @@ class LeakedToolCallFilter:
 
 STRICT_ADDENDUM = (
     'Choose JSON mode="chat" (no tool needed) or mode="tools" with 1 to 4 calls.\n'
-    '- mode="chat": ALWAYS choose {"mode":"chat"} when you have enough information to answer the user, for plain conversation/explanations/comparisons/refusals, or when all requested steps are finished. Never call a tool just to output text or re-verify what you already know.\n'
+    '- mode="chat": choose {"mode":"chat"} for plain conversation/explanations/comparisons/refusals, OR once EVERY requested step (including edits, commands, and verification) is complete. Do NOT stop early to explain a finding if you still have requested edits, commands, or tests left to run; conversely, once all requested work is done, do NOT call redundant tools just to output text or re-verify what you already know.\n'
     '- When you need user clarification or choices and ask_user_question is available, call tool="ask_user_question" in mode="tools" instead of ending the turn with a plain-text question.\n'
     '- Write/save/read plain local files (.py, .txt, .md, .json, .csv, .ini, .log) with write_file/read_file (forward slashes in file_path), NOT load_skill.\n'
     '- When a matching direct tool exists (e.g., create_<format>, read_file, write_file, edit, grep_search, glob, web_fetch for a known static URL unless browsing/clicking/searching in Brave is needed, run_shell_command), prefer it over load_skill; copy exact requested fields and omit unrequested optional fields.\n'
