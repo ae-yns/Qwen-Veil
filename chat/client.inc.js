@@ -938,7 +938,7 @@ function showLocalTemporaryChat() {
  // Combined Model & Reasoning Trigger (matches Screenshot 1!)
  const modelBtn = el('button', tbLeft, 'qtc-tool-btn qtc-model-btn');
  modelBtn.type = 'button';
- modelBtn.title = 'Model & Reasoning Effort';
+ modelBtn.title = 'Model & Reasoning Effort (changeable while running)';
 
  const sendWrap = el('div', toolbar, 'qtc-send-wrap');
  const stopBtn = el('button', sendWrap, 'qtc-stop');
@@ -1161,7 +1161,7 @@ function showLocalTemporaryChat() {
   const label = effortId === 'off' ? 'Thinking Off' : (EFFORT_MODES.find((x) => x.id === effortId)?.label || effortId);
   try {
    await apiPost({ sessionId: state.sessionId, setEffort: effortId });
-   showToast(`Reasoning → ${label}`);
+   showToast(state.running ? `Reasoning → ${label} (applies on next step)` : `Reasoning → ${label}`);
   } catch {}
  };
 

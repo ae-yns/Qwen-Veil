@@ -6,6 +6,145 @@ const qtcSaving=new Set(),qtcSaved=new Map();
    in Personalized mode, and strict non-persistence / ~/.qwen write protection. */
 const temporarySessions = new Map();
 const pendingTemporaryActions = new Map();
+const qtcRelaySessions = new Map();
+let qtcRelayServer = null;
+let qtcRelayPort = 0;
+let qtcRelayPromise = null;
+const ensureQtcEffortRelay = async () => {
+ if (qtcRelayServer && qtcRelayPort > 0) return qtcRelayPort;
+ if (qtcRelayPromise) return qtcRelayPromise;
+ qtcRelayPromise = (async () => {
+  const [httpMod, httpsMod] = await Promise.all([import('node:http'), import('node:https')]);
+  const srv = httpMod.createServer((req, res) => {
+   const rawUrl = String(req.url || '');
+   const m = rawUrl.match(/^\/s\/([0-9a-f]{32})(\/.*)?$/);
+   const entry = m ? qtcRelaySessions.get(m[1]) : null;
+   if (!entry) {
+    res.statusCode = 404;
+    res.end('Not found');
+    return;
+   }
+   const suffix = m[2] || '/';
+   const base = String(entry.targetBaseUrl || '').replace(/\/+$/, '');
+   let u;
+   try {
+    const rel = (suffix.startsWith('/v1/') || suffix === '/v1') && base.endsWith('/v1')
+     ? (suffix.slice(3) || '/')
+     : suffix;
+    u = new URL(base + (rel.startsWith('/') ? rel : '/' + rel));
+   } catch {
+    res.statusCode = 400;
+    res.end('Bad target');
+    return;
+   }
+   const chunks = [];
+   let totalBytes = 0;
+   let tooBig = false;
+   req.on('data', (c) => {
+    totalBytes += c.length;
+    if (totalBytes > 32 * 1024 * 1024) { tooBig = true; req.destroy(); return; }
+    chunks.push(c);
+   });
+   req.on('end', () => {
+    if (tooBig) return;
+    let bodyBuf = chunks.length ? Buffer.concat(chunks) : null;
+    const isChat = req.method === 'POST' && /\/chat\/completions(?:\?|$)/.test(u.pathname);
+    if (isChat && bodyBuf && bodyBuf.length) {
+     try {
+      const obj = JSON.parse(bodyBuf.toString('utf8'));
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+       const eff = entry.getEffort();
+       if (eff === 'off') {
+        delete obj.reasoning_effort;
+        delete obj.reasoning;
+        delete obj.thinking;
+        delete obj.reasoning_budget;
+        delete obj.thinking_budget;
+        obj.enable_thinking = false;
+        const tkw = (obj.chat_template_kwargs && typeof obj.chat_template_kwargs === 'object' && !Array.isArray(obj.chat_template_kwargs))
+         ? { ...obj.chat_template_kwargs } : {};
+        delete tkw.reasoning_effort;
+        delete tkw.thinking;
+        tkw.enable_thinking = false;
+        obj.chat_template_kwargs = tkw;
+        if (
+         entry.isBasalt && !entry.usesStrictProxy
+         && obj.response_format == null
+         && obj.tool_choice !== 'required'
+         && !(obj.tool_choice && typeof obj.tool_choice === 'object')
+         && Array.isArray(obj.messages) && obj.messages.length
+         && obj.messages[obj.messages.length - 1]?.role !== 'assistant'
+        ) {
+         obj.messages = [...obj.messages, { role: 'assistant', content: '\n' }];
+        }
+       } else if (eff === 'low' || eff === 'high' || eff === 'xhigh') {
+        const isMainTurn = obj.stream === true || (Array.isArray(obj.tools) && obj.tools.length > 0);
+        if (isMainTurn) {
+         delete obj.enable_thinking;
+         delete obj.reasoning;
+         delete obj.thinking;
+         delete obj.reasoning_budget;
+         delete obj.thinking_budget;
+         if (obj.chat_template_kwargs && typeof obj.chat_template_kwargs === 'object' && !Array.isArray(obj.chat_template_kwargs)) {
+          const tkw = { ...obj.chat_template_kwargs };
+          delete tkw.enable_thinking;
+          delete tkw.thinking;
+          delete tkw.reasoning_effort;
+          if (Object.keys(tkw).length) obj.chat_template_kwargs = tkw;
+          else delete obj.chat_template_kwargs;
+         }
+         obj.reasoning_effort = eff;
+        }
+       }
+       bodyBuf = Buffer.from(JSON.stringify(obj), 'utf8');
+      }
+     } catch {}
+    }
+    const headers = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+     const lk = k.toLowerCase();
+     if (lk === 'host' || lk === 'content-length' || lk === 'connection' || lk === 'transfer-encoding') continue;
+     if (v !== undefined) headers[k] = v;
+    }
+    if (bodyBuf) headers['content-length'] = String(bodyBuf.length);
+    headers.connection = 'close';
+    const transport = u.protocol === 'https:' ? httpsMod : httpMod;
+    const upReq = transport.request({
+     hostname: u.hostname,
+     port: u.port || (u.protocol === 'https:' ? 443 : 80),
+     path: u.pathname + u.search,
+     method: req.method || 'POST',
+     agent: false,
+     headers,
+    }, (upRes) => {
+     const resHeaders = { ...upRes.headers };
+     delete resHeaders['transfer-encoding'];
+     delete resHeaders.connection;
+     res.writeHead(upRes.statusCode || 502, resHeaders);
+     upRes.pipe(res);
+    });
+    upReq.on('error', () => {
+     if (!res.headersSent) { res.statusCode = 502; res.end('Upstream error'); }
+     else res.destroy();
+    });
+    req.on('aborted', () => upReq.destroy());
+    res.on('close', () => { if (!res.writableEnded) upReq.destroy(); });
+    if (bodyBuf) upReq.end(bodyBuf);
+    else upReq.end();
+   });
+  });
+  await new Promise((resolve, reject) => {
+   srv.once('error', reject);
+   srv.listen(0, '127.0.0.1', resolve);
+  });
+  srv.unref();
+  qtcRelayServer = srv;
+  qtcRelayPort = srv.address().port;
+  return qtcRelayPort;
+ })();
+ try { return await qtcRelayPromise; }
+ catch (err) { qtcRelayPromise = null; throw err; }
+};
 const QTC_WRITE_MEMORY_TOOLS = ['save_memory', 'manage_memory', 'write_memory', 'delete_memory'];
 const QTC_ALL_MEMORY_TOOLS = ['save_memory', 'manage_memory', 'search_memory', 'write_memory', 'delete_memory'];
 const QTC_FILE_WRITE_TOOLS = new Set(['edit', 'write_file', 'notebook_edit', 'replace', 'create_file', 'multi_edit']);
@@ -74,6 +213,7 @@ const destroyTemporarySession = async (sessionId) => {
  const s = temporarySessions.get(sessionId);
  if (!s) return;
  temporarySessions.delete(sessionId);
+ if (s.relayToken) qtcRelaySessions.delete(s.relayToken);
  if (s.idleTimer) clearTimeout(s.idleTimer);
  for (const [id, entry] of [...pendingTemporaryActions.entries()]) {
   if (entry.sessionId === sessionId) {
@@ -151,6 +291,7 @@ const ensureQtcCleanup = () => {
  qtcCleanupRegistered = true;
  const sweep = () => {
   for (const id of [...temporarySessions.keys()]) void destroyTemporarySession(id);
+  try { qtcRelayServer?.close(); } catch {}
  };
  process.once('SIGTERM', sweep);
  process.once('SIGINT', sweep);
@@ -398,21 +539,23 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
   return res.json({ ok: true, mode, live: true });
  }
 
- // 3. Live model or effort change
+ // 3. Live model or effort change (works idle or mid-generation, including Thinking ON <-> OFF without restart)
  if (body.setModel !== undefined || body.setEffort !== undefined) {
   const s = typeof body.sessionId === 'string' ? temporarySessions.get(body.sessionId) : null;
   if (!s) return res.json({ ok: true, live: false });
   if (typeof body.setModel === 'string' && body.setModel) {
    s.model = body.setModel;
+   if (s.relayToken && s.providerBaseUrls?.has(body.setModel)) {
+    const rEntry = qtcRelaySessions.get(s.relayToken);
+    if (rEntry) rEntry.targetBaseUrl = s.providerBaseUrls.get(body.setModel);
+   }
    s.send({ type: 'control_request', request_id: 'model-' + Date.now(), request: { subtype: 'set_model', model: body.setModel } });
   }
   if (typeof body.setEffort === 'string' && QTC_EFFORTS.includes(body.setEffort)) {
    if (s.effort !== body.setEffort) {
-    const crossedOff = (s.effort === 'off') !== (body.setEffort === 'off');
     s.effort = body.setEffort;
-    if (crossedOff) {
-     s.needsRestart = true;
-    } else {
+    s.turnEffort = body.setEffort;
+    if (body.setEffort !== 'off') {
      s.send({ type: 'control_request', request_id: 'effort-' + Date.now(), request: { subtype: 'set_effort', effort: body.setEffort } });
     }
    }
@@ -691,14 +834,14 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
  const probeEngineHealth = async (origin, apiKey, signal) => {
   try {
    const models = await localEngineReq(origin, apiKey, '/v1/models', null, signal);
-   const list = Array.isArray(models?.data)
-    ? [...new Set(models.data.map((m) => (typeof m?.id === 'string' ? m.id.trim() : '')).filter(Boolean))]
-    : [];
-   return { ok: true, model: list[0] || '', models: list };
+   const rows = Array.isArray(models?.data) ? models.data : [];
+   const list = [...new Set(rows.map((m) => (typeof m?.id === 'string' ? m.id.trim() : '')).filter(Boolean))];
+   const isBasalt = rows.some((m) => String(m?.owned_by || '').toLowerCase() === 'basalt' || String(m?.source || '').toLowerCase() === 'preset');
+   return { ok: true, model: list[0] || '', models: list, isBasalt };
   } catch {}
   const health = await localEngineReq(origin, apiKey, '/health', null, signal);
   const m = typeof health?.model === 'string' ? health.model.trim() : '';
-  return { ok: true, model: m, models: m ? [m] : [] };
+  return { ok: true, model: m, models: m ? [m] : [], isBasalt: false };
  };
 
  const parseSkillDesc = (raw) => {
@@ -867,7 +1010,8 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
   else if (userSettings?.model?.name && models.some((m) => m.id === userSettings.model.name)) current = userSettings.model.name;
   else if (live.model && models.some((m) => m.id === live.model)) current = live.model;
   else if (models.length) current = models[0].id;
-  const defaultEffort = QTC_EFFORTS.includes(userSettings?.model?.reasoningEffort) ? userSettings.model.reasoningEffort : 'xhigh';
+  const rawDefEff = userSettings?.model?.reasoningEffort === 'none' ? 'off' : userSettings?.model?.reasoningEffort;
+  const defaultEffort = QTC_EFFORTS.includes(rawDefEff) ? rawDefEff : 'xhigh';
   const rawDefApproval = userSettings?.tools?.approvalMode || basaltCfg.defaultApproval;
   const defaultApproval = QTC_MODES.includes(rawDefApproval) ? rawDefApproval : 'default';
   const workspaceCwd = typeof primaryBoundWorkspace === 'string' && primaryBoundWorkspace ? primaryBoundWorkspace : '';
@@ -894,7 +1038,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
  }
 
  // 7. Chat turn request
- let stagingDir, stagingRunner;
+ let stagingDir, stagingRunner, stagingRelayToken;
  const abort = new AbortController();
  res.once('close', () => abort.abort());
  const timeout = setTimeout(() => abort.abort(), 600000);
@@ -1000,15 +1144,19 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     const estimate=apiMessages.reduce((sum,m)=>sum+8+(Array.isArray(m.content)?m.content:[{text:m.content}]).reduce((n,part)=>n+(part.type==='image_url'?estimateContentTokens([{role:'user',parts:[{inlineData:{mimeType:'image/png',data:''}}]}]):estimateContextTextTokens(part.text)),0),0);
     if(estimate>=hard)return fail(400,'These attachments and messages exceed the No tools context budget. Select a tools-enabled mode and send your question again. The files are still in this Temporary Chat.');
    }
+   const noToolsMessages = (effort === 'off' && health.isBasalt && apiMessages.length && apiMessages[apiMessages.length - 1]?.role !== 'assistant')
+    ? [...apiMessages, { role: 'assistant', content: '\n' }]
+    : apiMessages;
    const payload = {
     model: activeModel,
-    reasoning_effort: effort === 'off' ? 'low' : effort,
+    ...(effort === 'off'
+     ? { enable_thinking: false, chat_template_kwargs: { enable_thinking: false } }
+     : { reasoning_effort: effort }),
     stream: true,
     stream_options: { include_usage: true },
     max_tokens: 16384,
-    messages: apiMessages,
+    messages: noToolsMessages,
    };
-   if (effort === 'off') payload.chat_template_kwargs = { enable_thinking: false };
 
    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
    res.setHeader('Cache-Control', 'no-store, no-transform');
@@ -1064,8 +1212,22 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     await streamNoTools(payload);
    } catch (err) {
     if (err?.upstreamStatus === 400 || err?.upstreamStatus === 422) {
-     const fallbackPayload = { model: activeModel, stream: true, max_tokens: 16384, messages: apiMessages };
-     await streamNoTools(fallbackPayload);
+     const fallbackPayload = {
+      model: activeModel,
+      ...(effort === 'off' ? { enable_thinking: false } : {}),
+      stream: true,
+      max_tokens: 16384,
+      messages: apiMessages,
+     };
+     try {
+      await streamNoTools(fallbackPayload);
+     } catch (err2) {
+      if ((err2?.upstreamStatus === 400 || err2?.upstreamStatus === 422) && effort === 'off') {
+       await streamNoTools({ model: activeModel, stream: true, max_tokens: 16384, messages: apiMessages });
+      } else {
+       throw err2;
+      }
+     }
     } else {
      throw err;
     }
@@ -1196,9 +1358,8 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     }
    }
   }
-  const effortChanged = session && ((session.effort === 'off') !== (effort === 'off'));
   const workspaceChanged = session && (session.requestedWs !== requestedWs);
-  if (session && (session.runner.exitCode !== null || session.personalized !== personalized || effortChanged || workspaceChanged || session.needsRestart)) {
+  if (session && (session.runner.exitCode !== null || session.personalized !== personalized || workspaceChanged || session.needsRestart)) {
    await destroyTemporarySession(sessionId);
    session = null;
   }
@@ -1216,22 +1377,41 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
    const memCopy = personalized ? await copyMemoriesIntoVolatile(pathQ.join(dot, 'memories')) : { count: 0 };
    const cwd = (requestedWs && requestedWs.length > 0) ? requestedWs : fallbackWork;
 
-   const providersWithCaps = basaltCfg.providers.map((p) => ({
-    ...p,
-    generationConfig: {
-     ...(p.generationConfig || {}),
-     extra_body: {
-      ...((p.generationConfig && p.generationConfig.extra_body) || {}),
-      ...(effort === 'off'
-       ? { enable_thinking: false, chat_template_kwargs: { enable_thinking: false } }
-       : { reasoning_effort: effort }),
+   const relayPort = await ensureQtcEffortRelay();
+   const relayToken = stagingRelayToken = cryptoQ.randomBytes(16).toString('hex');
+   const relayBaseUrl = `http://127.0.0.1:${relayPort}/s/${relayToken}/v1`;
+   const providerBaseUrls = new Map();
+   for (const p of basaltCfg.providers) {
+    providerBaseUrls.set(p.id, p.baseUrl || (basaltCfg.upstreamOrigin + '/v1'));
+   }
+   const realTargetBaseUrl = providerBaseUrls.get(activeModel) || (basaltCfg.upstreamOrigin + '/v1');
+   const usesStrictProxy = /:18083(?:\/|$)/.test(String(realTargetBaseUrl || ''));
+   const relayEntry = {
+    targetBaseUrl: realTargetBaseUrl,
+    isBasalt: Boolean(health.isBasalt),
+    usesStrictProxy,
+    getEffort: () => (session ? session.effort : effort),
+   };
+   qtcRelaySessions.set(relayToken, relayEntry);
+
+   const providersWithCaps = basaltCfg.providers.map((p) => {
+    const cleanExtra = { ...((p.generationConfig && p.generationConfig.extra_body) || {}) };
+    delete cleanExtra.reasoning_effort;
+    delete cleanExtra.enable_thinking;
+    delete cleanExtra.chat_template_kwargs;
+    const genCfg = { ...(p.generationConfig || {}) };
+    if (Object.keys(cleanExtra).length) genCfg.extra_body = cleanExtra;
+    else delete genCfg.extra_body;
+    return {
+     ...p,
+     baseUrl: relayBaseUrl,
+     generationConfig: genCfg,
+     capabilities: {
+      ...(p.capabilities || {}),
+      reasoning: { thinking: true, profile: 'openai-effort', efforts: ['low', 'high', 'xhigh'], defaultEffort: 'xhigh', disableField: 'enable_thinking' },
      },
-    },
-    capabilities: {
-     ...(p.capabilities || {}),
-     reasoning: { thinking: true, profile: 'openai-effort', efforts: ['low', 'high', 'xhigh'], defaultEffort: 'xhigh', disableField: 'enable_thinking' },
-    },
-   }));
+    };
+   });
 
    // Disable all memory tools (avoiding 0.31.1 background memory agents and legacy search_memory denials);
    // in Personalized mode, saved memories are mirrored read-only into dot/memories for on-demand grep_search/read_file.
@@ -1251,7 +1431,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     `edit(**/QWEN.local.md)`,
    ];
 
-   const activeBaseUrl = providersWithCaps.find((p) => p.id === activeModel)?.baseUrl || (basaltCfg.upstreamOrigin + '/v1');
+   const activeBaseUrl = relayBaseUrl;
    const settings = {
     $version: 4,
     env: { QWEN_LOCAL_API_KEY: basaltCfg.apiKey },
@@ -1288,7 +1468,6 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     },
     tools: { exclude: blockedTools },
    };
-   if (effort === 'off') settings.model.generationConfig = { enable_thinking: false, reasoning: false };
    await fsQ.writeFile(pathQ.join(dot, 'settings.json'), JSON.stringify(settings));
 
    const windowsHomePosix = windowsHomeQ.replace(/\\/g, '/');
@@ -1359,11 +1538,14 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     attachDir,
     attachSeq: 0,
     runner,
+    relayToken,
+    providerBaseUrls,
     personalized,
     notesCount: memCopy.count,
     model: activeModel,
     effort,
     turnEffort: effort,
+    inThinkingBlock: false,
     approvalMode: approval,
     needsRestart: false,
     runnerBusy: false,
@@ -1408,7 +1590,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     },
    };
    temporarySessions.set(sessionId, session);
-   stagingDir = stagingRunner = undefined;
+   stagingDir = stagingRunner = stagingRelayToken = undefined;
    session.touch();
 
    // Initialize with 10-minute can_use_tool timeout so users can review approvals comfortably.
@@ -1657,14 +1839,15 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
      if (e.type === 'content_block_start') {
       const cb = e.content_block || {};
       session.blockMeta.set(e.index, cb);
-      if (cb.type === 'thinking' && session.turnEffort !== 'off') {
+      if (cb.type === 'thinking' && session.effort !== 'off') {
+       session.inThinkingBlock = true;
        turn.emit({ thinkingStart: true });
       } else if (cb.type === 'tool_use') {
        turn.emit({ toolStart: { id: cb.id || ('tool_' + e.index), name: cb.name || 'tool', input: cb.input || null } });
       }
      } else if (e.type === 'content_block_delta') {
       const d = e.delta || {};
-      if (d.type === 'thinking_delta' && d.thinking && session.turnEffort !== 'off') {
+      if (d.type === 'thinking_delta' && d.thinking && (session.effort !== 'off' || session.inThinkingBlock)) {
        turn.emit({ thought: d.thinking });
       } else if (d.type === 'text_delta' && d.text) {
        turn.hasText = true;
@@ -1675,7 +1858,10 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
       }
      } else if (e.type === 'content_block_stop') {
       const meta = session.blockMeta.get(e.index);
-      if (meta?.type === 'thinking') turn.emit({ thinkingStop: true });
+      if (meta?.type === 'thinking' && session.inThinkingBlock) {
+       session.inThinkingBlock = false;
+       turn.emit({ thinkingStop: true });
+      }
       session.blockMeta.delete(e.index);
      } else if (e.type === 'tool_progress') {
       const txt = typeof e.content === 'string' ? e.content : JSON.stringify(e.content);
@@ -1725,6 +1911,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
       ? lastStderr.split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !/^INFO:\s*Could not find files/i.test(s)).slice(-2).join(' | ')
       : '';
      session.runnerBusy = false;
+     session.inThinkingBlock = false;
      turn.emit({ result: { isError: Boolean(m.is_error), text: m.result || errDetail || errLines || '', usage: u, durationMs: m.duration_ms || null }, done: true });
      session.activeTurn = null;
      turn.end();
@@ -1758,6 +1945,10 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
    }
    if (session.model !== activeModel) {
     session.model = activeModel;
+    if (session.relayToken && session.providerBaseUrls?.has(activeModel)) {
+     const rEntry = qtcRelaySessions.get(session.relayToken);
+     if (rEntry) rEntry.targetBaseUrl = session.providerBaseUrls.get(activeModel);
+    }
     session.send({ type: 'control_request', request_id: 'model-' + Date.now(), request: { subtype: 'set_model', model: activeModel } });
    }
    if (session.effort !== effort) {
@@ -1849,6 +2040,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     resolve();
    };
    const onAbort = () => {
+    session.inThinkingBlock = false;
     if (session.activeTurn && session.activeTurn.end === finish) {
      session.activeTurn = null;
      for (const [id, entry] of [...pendingTemporaryActions.entries()]) {
@@ -1882,6 +2074,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
   }
  } finally {
   clearTimeout(timeout);
+  if (stagingRelayToken) qtcRelaySessions.delete(stagingRelayToken);
   if (stagingDir) {
    try { stagingRunner?.kill(); } catch {}
    await qtcRemove(stagingDir);

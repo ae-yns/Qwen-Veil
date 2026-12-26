@@ -1773,6 +1773,15 @@ def build(
                     maxRetries=3,
                     modalities=dict(image=True),
                 ),
+                capabilities=dict(
+                    reasoning=dict(
+                        thinking=True,
+                        profile='openai-effort',
+                        efforts=['low', 'high', 'xhigh'],
+                        defaultEffort='xhigh',
+                        disableField='enable_thinking',
+                    )
+                ),
             )
             for mid in final_models
         ]

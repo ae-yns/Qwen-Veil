@@ -586,6 +586,12 @@ def _sanitize_status_note(raw: Any, messages: list[dict[str, Any]]) -> str:
     s = ' '.join(s.split()).strip()
     if not s:
         return ''
+    if re.match(
+        r'^(?:the\s+user\s+(?:is\s+asking|asks|wants)|okay,\s+the\s+user|no\s+tools?\s+needed\b|i\s+should\s+(?:respond|reply|answer)\b)',
+        s,
+        re.I,
+    ):
+        return ''
     if len(s) > 240:
         cut = s[:240]
         matches = list(re.finditer(r'[.!?](?=\s|$)', cut))
@@ -812,6 +818,30 @@ def _strip_thinking_controls_for_nothink(payload: dict[str, Any]) -> dict[str, A
     tkw.pop('thinking', None)
     tkw['enable_thinking'] = False
     out['chat_template_kwargs'] = tkw
+    return out
+
+
+def _with_basalt_nothink_prefill(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Append a single newline assistant prefill for Basalt-Ada non-thinking replies.
+
+    Basalt's `continued_reply()` renders a trailing assistant message when thinking is
+    disabled as `<|im_start|>assistant\\n<think></think>\\n` (no echoed newline), breaking
+    Qwen4's empty-think attractor where abliterated/quantized weights otherwise leak
+    private chain-of-thought monologue straight into normal answer `content`.
+    """
+    if payload.get('response_format') is not None:
+        return None
+    tc = payload.get('tool_choice')
+    if tc == 'required' or isinstance(tc, dict):
+        return None
+    msgs = payload.get('messages')
+    if not isinstance(msgs, list) or not msgs:
+        return None
+    last_role = str((msgs[-1] or {}).get('role') or '').lower() if isinstance(msgs[-1], dict) else ''
+    if last_role == 'assistant':
+        return None
+    out = dict(payload)
+    out['messages'] = list(msgs) + [{'role': 'assistant', 'content': '\n'}]
     return out
 
 
@@ -1301,6 +1331,7 @@ class StrictProxyState:
             if direct
             else urllib.request.build_opener()
         )
+        self._is_basalt: bool | None = None
         self.lock = threading.Lock()
         self.stats = {
             'total': 0,
@@ -1332,6 +1363,31 @@ class StrictProxyState:
         self.flag_file.parent.mkdir(parents=True, exist_ok=True)
         self.flag_file.write_text('on\n' if on else 'off\n', encoding='utf8')
         return self.is_enabled()
+
+    def is_basalt_upstream(self) -> bool:
+        cached = self._is_basalt
+        if cached is not None:
+            return cached
+        try:
+            req = urllib.request.Request(self.upstream + '/v1/models', method='GET')
+            with self.opener.open(req, timeout=1.5) as resp:
+                if getattr(resp, 'status', 200) == 200:
+                    data = json.load(resp)
+                    rows = data.get('data') if isinstance(data, dict) else None
+                    if isinstance(rows, list):
+                        found = any(
+                            isinstance(m, dict)
+                            and (
+                                str(m.get('owned_by') or '').lower() == 'basalt'
+                                or str(m.get('source') or '').lower() == 'preset'
+                            )
+                            for m in rows
+                        )
+                        self._is_basalt = found
+                        return found
+        except Exception:
+            pass
+        return False
 
     def inc(self, key: str, delta: int = 1) -> None:
         with self.lock:
@@ -1996,10 +2052,20 @@ def make_handler(state: StrictProxyState):
                 or payload.get('response_format') is not None
             ):
                 state.inc('passthrough')
-                # Keep Strict: OFF 100% transparent; when Strict is ON, prevent tiny non-streaming
-                # background side-queries (e.g., max_tokens <= 256 summaries) from running hidden thinking.
+                th_en, th_fwd = _extract_thinking_controls(payload)
+                # When Thinking is explicitly OFF on Basalt-Ada (Strict ON or OFF, tools or no tools),
+                # normalize thinking-off flags and add the 1-token newline assistant prefill so Qwen4
+                # never leaks internal thinking monologue into normal answer content.
+                if not th_en and payload.get('response_format') is None and state.is_basalt_upstream():
+                    clean_off = _strip_thinking_controls_for_nothink(payload)
+                    prefilled_off = _with_basalt_nothink_prefill(clean_off)
+                    if prefilled_off is not None:
+                        clean_bytes = json.dumps(clean_off, ensure_ascii=False).encode('utf8')
+                        pref_bytes = json.dumps(prefilled_off, ensure_ascii=False).encode('utf8')
+                        return self._forward_raw('POST', self.path, pref_bytes, fwd_headers, is_stream, alt_body=clean_bytes)
+                # Keep Strict: OFF transparent when Thinking is ON; when Strict is ON, prevent tiny
+                # non-streaming background side-queries (e.g., max_tokens <= 256 summaries) from running hidden thinking.
                 if state.is_enabled() and not is_stream and 0 < orig_max <= 256:
-                    th_en, th_fwd = _extract_thinking_controls(payload)
                     if th_en and not th_fwd:
                         nt_body = json.dumps(_strip_thinking_controls_for_nothink(payload), ensure_ascii=False).encode('utf8')
                         return self._forward_raw('POST', self.path, nt_body, fwd_headers, is_stream, alt_body=raw)
@@ -2447,6 +2513,10 @@ def make_handler(state: StrictProxyState):
                     payload, messages, '', keep_tools=False,
                     include_reasoning=False, trailing_system=False,
                 )
+                if state.is_basalt_upstream():
+                    pref_reply = _with_basalt_nothink_prefill(reply_payload)
+                    if pref_reply is not None:
+                        reply_payload = pref_reply
                 reply_bytes = json.dumps(reply_payload, ensure_ascii=False).encode('utf8')
                 reply_alt_bytes = json.dumps(reply_alt, ensure_ascii=False).encode('utf8')
                 retry_bytes = json.dumps(retry_no_notes, ensure_ascii=False).encode('utf8')
@@ -2468,6 +2538,31 @@ def make_handler(state: StrictProxyState):
                 )
 
             # No thinking happened during anyOf (e.g., Thinking: Off or engine skipped thinking) -> normal unconstrained reply.
+            if not thinking_enabled:
+                reply_payload = _strip_thinking_controls_for_nothink(payload)
+                if not state.fallback_keep_tools:
+                    reply_payload.pop('tools', None)
+                    reply_payload.pop('tool_choice', None)
+                    reply_payload['messages'] = list(messages)
+                clean_bytes = json.dumps(reply_payload, ensure_ascii=False).encode('utf8')
+                reply_bytes = clean_bytes
+                reply_alt_bytes = None
+                if state.is_basalt_upstream():
+                    pref_off = _with_basalt_nothink_prefill(reply_payload)
+                    if pref_off is not None:
+                        reply_bytes = json.dumps(pref_off, ensure_ascii=False).encode('utf8')
+                        reply_alt_bytes = clean_bytes
+                return self._forward_raw(
+                    'POST',
+                    self.path,
+                    reply_bytes,
+                    req_headers,
+                    is_stream,
+                    recover_tools=tools,
+                    has_skill_split=has_skill_split,
+                    alt_body=reply_alt_bytes,
+                )
+
             reply_payload = dict(payload)
             reply_alt_bytes = None
             if not state.fallback_keep_tools:
