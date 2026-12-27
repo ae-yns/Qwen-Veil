@@ -12,6 +12,11 @@ import navigation as nav
 import site_guard as guard
 import session_memory as memory
 
+for name in ('NUL.txt', 'com1.log', 'LPT².csv', 'CONOUT$', 'bad.', 'bad ', 'a:b', 'a?b'):
+    assert guard.reserved_filename(name), name
+for name in ('fixture.bin', 'console.txt', 'com10.csv'):
+    assert not guard.reserved_filename(name), name
+
 
 class Socket:
     def send(self, data):

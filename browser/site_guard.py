@@ -92,13 +92,25 @@ def failure(policy,err):
  elif isinstance(err,ValueError):msg='File response incomplete or unsupported. Use a direct HTTPS link.'
  else:msg='Transfer interrupted. No complete file confirmed.'
  note(policy,'Download failed: '+msg)
+def is_junction(path):
+ if hasattr(path,'is_junction'):return path.is_junction()
+ import stat
+ return path.lstat().st_reparse_tag==stat.IO_REPARSE_TAG_MOUNT_POINT
+def reserved_filename(name):
+ # Only single filename components reach this guard. Python 3.11/3.12
+ # lack ntpath.isreserved, so also check invalid characters and devices.
+ if ':' in name:return True
+ if hasattr(os.path,'isreserved'):return os.path.isreserved(name)
+ if name.endswith((' ','.')) or re.search(r'[\x00-\x1f<>:"/\\|?*]',name):return True
+ stem=name.partition('.')[0].rstrip(' ').upper()
+ return bool(re.fullmatch(r'CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]',stem))
 def suggestion(x):
  h=Message()
  for header in x.get('responseHeaders',[]):
   if header['name'].lower()=='content-disposition':h['Content-Disposition']=header['value']
  name=h.get_filename() or unquote(urlsplit(x['request']['url']).path.split('/')[-1]) or 'download.bin'
  name=re.sub(r'[^\w .()-]','_',name).strip(' .')[-120:]
- if not name or os.path.isreserved(name) or name.casefold() in ('desktop.ini','autorun.inf'):return 'download.bin'
+ if not name or reserved_filename(name) or name.casefold() in ('desktop.ini','autorun.inf'):return 'download.bin'
  return name
 def choose(name):
  from brave_panel import gui
@@ -113,7 +125,7 @@ def choose(name):
   if not result:raise PermissionError()
   dest=Path(result)
   folder(dest.parent)
-  if os.path.lexists(dest) or ':' in dest.name or os.path.isreserved(dest.name):raise FileExistsError()
+  if os.path.lexists(dest) or ':' in dest.name or reserved_filename(dest.name):raise FileExistsError()
   return dest
  finally:root.destroy()
 def save_stream(w,sid,dest,selected,reader,expected):
@@ -166,7 +178,7 @@ def folder(value):
  if not p.is_absolute() or not re.fullmatch('[a-zA-Z]:',p.drive) or ':' in str(p)[2:] or '..' in p.parts:raise ValueError('Use an absolute local folder')
  if ctypes.windll.kernel32.GetDriveTypeW(str(p.anchor)) not in (2,3):raise ValueError('Local drives only')
  for part in [*reversed(p.parents),p]:
-  if part.is_symlink() or part.is_junction():raise ValueError('Select the actual local folder, not a link')
+  if part.is_symlink() or is_junction(part):raise ValueError('Select the actual local folder, not a link')
  if not p.is_dir():raise ValueError('Choose an existing folder')
  return p.resolve(strict=True)
 def destination(profile,value=None):
@@ -281,7 +293,7 @@ class Watch:
    size=info['size']
    if type(size)!=int or not 0<=size<=134217728:raise ValueError()
    title=re.sub(r'[^\w .()-]','_',str(info['name']))[:120].strip(' .')
-   if not title or os.path.isreserved(title) or title.casefold() in ('desktop.ini','autorun.inf'):title='download.bin'
+   if not title or reserved_filename(title) or title.casefold() in ('desktop.ini','autorun.inf'):title='download.bin'
    selected=mode(self.policy.profile)
    if selected in ('persistent','session','autosave'):return
    navigation.approve('Allow this download?',f'File: {title}\nFrom: {source}\n\nChoose a local destination for this generated file.')

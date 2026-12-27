@@ -1761,7 +1761,8 @@ def make_handler(state: StrictProxyState):
                         and not prefix_before_content
                     ):
                         while True:
-                            chunk = resp.read(4096)
+                            # Forward available SSE bytes without waiting for a full 4 KiB.
+                            chunk = resp.read1(4096)
                             if not chunk:
                                 break
                             self._write_client(chunk)

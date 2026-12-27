@@ -33,7 +33,7 @@ def run(port,*args):
 def wipe():
     import shutil
     if profile.exists():
-        if profile.resolve()!=root/'BraveProfile' or profile.is_junction() or endpoint():
+        if profile.resolve()!=root/'BraveProfile' or site_guard.is_junction(profile) or endpoint():
             raise RuntimeError('Profile still open or redirected')
         shutil.rmtree(profile)
 def close():

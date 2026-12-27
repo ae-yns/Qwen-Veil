@@ -243,6 +243,21 @@ def _resolve_acp_agent(data: bytes) -> list[ResolvedEdit]:
         )
     )
 
+    # The host response is block-local. Carry it past the elicitation branch
+    # so a rejection cannot throw a ReferenceError and abort the whole batch.
+    batch_scope = _unique_match(
+        rb'let responseMeta\d*;(?=try\{const elicitationResult=details\.type)',
+        data,
+        'acpAgent:batch_scope',
+    )
+    batch_output = _unique_match(
+        rb'const output=await host\.requestPermission\(params,tools\.signal\);',
+        data,
+        'acpAgent:batch_output',
+    )
+    edits.append(ResolvedEdit('batch_scope', 'core', batch_scope.end(), 0, 'let output;'))
+    edits.append(ResolvedEdit('batch_output', 'core', batch_output.start(), len(b'const '), ''))
+
     m0 = _unique_match(
         rb'if\(details\.type==="ask_user_question"&&cancelReason!=="timeout"&&cancelReason!=="session_closed"\)\{questionDeclined=true\}'
         rb'(?=stopBatch\(\);await cancel\(state,details,)',
