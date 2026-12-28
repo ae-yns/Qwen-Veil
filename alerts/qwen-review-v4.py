@@ -141,11 +141,11 @@ def ask(e,demo=False):
     if result and not demo and enabled():print(json.dumps(decision(result[0])),flush=True)
 def popup(kind):
     import ctypes.wintypes,winsound,ctypes
-    # Desktop can emit PermissionRequest and then permission_prompt for one question.
-    if kind=='question' and len(sys.argv)>3:
+    # Desktop and the hook can announce the same event concurrently.
+    if kind in ('question','complete','approval') and len(sys.argv)>3:
         kernel=ctypes.WinDLL('kernel32',use_last_error=True)
         kernel.CreateMutexW.restype=ctypes.c_void_p
-        handle=kernel.CreateMutexW(None,False,'Local\\QwenVeilQuestion-'+sys.argv[3])
+        handle=kernel.CreateMutexW(None,False,'Local\\QwenVeil-'+kind+'-'+sys.argv[3])
         if handle and ctypes.get_last_error()==183:return
     indicator=kind in ('on','off')
     if not indicator and not enabled():return

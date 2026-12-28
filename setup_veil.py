@@ -931,6 +931,10 @@ def _patch_runtime_files(
                     off, cnt, txt = entry
                     norm.append((off, cnt, txt, 'always'))
             file_specs.append((key, norm))
+        file_specs.extend(
+            (fp.path, [(e.offset, e.count, e.text, e.feature) for e in fp.edits])
+            for fp in plan.files if fp.role in ('web-fetch', 'turn-alert')
+        )
     else:
         if not plan.ok:
             raise ValueError(
