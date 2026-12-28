@@ -15,6 +15,1185 @@ if (IS_VEIL_TEMP_FRAME && typeof document !== 'undefined' && !document.getElemen
  (document.head || document.documentElement).appendChild(st);
 }
 
+/* Publication-grade KaTeX display/inline styling & LaTeX delimiter normalizer (\[...\], \(...\), bare math envs). */
+if (typeof document !== 'undefined' && !document.getElementById('veil-math-css')) {
+ const mst = document.createElement('style');
+ mst.id = 'veil-math-css';
+ mst.textContent = [
+  '.katex{font-size:1.09em!important}',
+  '.katex-display{display:block!important;margin:1.25em 0!important;padding:.45em .5em!important;text-align:center!important;overflow-x:auto!important;overflow-y:hidden!important}',
+  '.katex-display>.katex{display:block!important;font-size:1.28em!important;line-height:1.35!important;text-align:center!important;white-space:nowrap}',
+  '.katex-display>.katex>.katex-html{display:block!important;position:relative!important}',
+  '.katex-display>.katex>.katex-html>.katex-tag{position:absolute!important;right:.25em!important}',
+ ].join('');
+ (document.head || document.documentElement).appendChild(mst);
+}
+
+function veilNormalizeMath(src) {
+ if (typeof src !== 'string' || (!src.includes('\\') && !src.includes('$$'))) return src;
+ const n = src.length;
+ let out = '';
+ let i = 0;
+ const isEscaped = (pos) => {
+  let bs = 0;
+  for (let k = pos - 1; k >= 0 && src[k] === '\\'; k--) bs++;
+  return (bs & 1) === 1;
+ };
+ const atLineStart = (pos) => pos === 0 || src[pos - 1] === '\n';
+ const emitDisplay = (inner, afterPos) => {
+  const body = inner.trim();
+  if (!body) return false;
+  if (out.length > 0 && !out.endsWith('\n')) out += '\n';
+  out += '$$\n' + body + '\n$$';
+  if (afterPos < n && src[afterPos] !== '\n') out += '\n';
+  return true;
+ };
+ const BARE_ENV_RE = /^\\begin\{(equation\*?|align\*?|aligned|gather\*?|multline\*?|cases)\}/;
+
+ while (i < n) {
+  if (atLineStart(i)) {
+   let sp = i;
+   while (sp < n && sp - i < 3 && src[sp] === ' ') sp++;
+   const ch = src[sp];
+   if (ch === '`' || ch === '~') {
+    let fLen = 0;
+    while (sp + fLen < n && src[sp + fLen] === ch) fLen++;
+    if (fLen >= 3) {
+     const nl = src.indexOf('\n', sp + fLen);
+     if (nl === -1) { out += src.slice(i); break; }
+     let pos = nl + 1;
+     let end = n;
+     while (pos < n) {
+      let cs = pos;
+      while (cs < n && cs - pos < 3 && src[cs] === ' ') cs++;
+      let cf = 0;
+      while (cs + cf < n && src[cs + cf] === ch) cf++;
+      const cnl = src.indexOf('\n', cs + cf);
+      const lineEnd = cnl === -1 ? n : cnl;
+      if (cf >= fLen && src.slice(cs + cf, lineEnd).trim() === '') {
+       end = cnl === -1 ? n : cnl + 1;
+       break;
+      }
+      pos = cnl === -1 ? n : cnl + 1;
+     }
+     out += src.slice(i, end);
+     i = end;
+     continue;
+    }
+   }
+  }
+
+  if (src[i] === '`') {
+   let ticks = 0;
+   while (i + ticks < n && src[i + ticks] === '`') ticks++;
+   const closeTok = '`'.repeat(ticks);
+   let search = i + ticks;
+   let closeIdx = -1;
+   while (search < n) {
+    const found = src.indexOf(closeTok, search);
+    if (found === -1) break;
+    if ((found === i + ticks || src[found - 1] !== '`') && src[found + ticks] !== '`') {
+     closeIdx = found;
+     break;
+    }
+    search = found + 1;
+   }
+   if (closeIdx !== -1) {
+    out += src.slice(i, closeIdx + ticks);
+    i = closeIdx + ticks;
+    continue;
+   }
+   out += closeTok;
+   i += ticks;
+   continue;
+  }
+
+  if (src[i] === '$' && src[i + 1] === '$' && !isEscaped(i)) {
+   let j = i + 2;
+   let closeIdx = -1;
+   while (j < n - 1) {
+    if (src[j] === '$' && src[j + 1] === '$' && !isEscaped(j)) { closeIdx = j; break; }
+    j++;
+   }
+   if (closeIdx !== -1 && emitDisplay(src.slice(i + 2, closeIdx), closeIdx + 2)) {
+    i = closeIdx + 2;
+    continue;
+   }
+   out += '$$';
+   i += 2;
+   continue;
+  }
+
+  if (src[i] === '$' && src[i + 1] !== '$' && !isEscaped(i)) {
+   const nextCh = src[i + 1] || '';
+   if (nextCh && nextCh !== ' ' && nextCh !== '\t' && nextCh !== '\n') {
+    let j = i + 1;
+    let closeIdx = -1;
+    while (j < n) {
+     if (src[j] === '\n' && src[j + 1] === '\n') break;
+     if (src[j] === '$' && src[j + 1] !== '$' && !isEscaped(j)) {
+      if (src[j - 1] !== ' ' && src[j - 1] !== '\t') { closeIdx = j; break; }
+     }
+     j++;
+    }
+    if (closeIdx !== -1) {
+     const inner = src.slice(i + 1, closeIdx);
+     const looksCurrency = /^\d[\d,.]*\s+/.test(inner) && !/[\\^_{}=<>+\-*/]/.test(inner);
+     if (!looksCurrency) {
+      out += src.slice(i, closeIdx + 1);
+      i = closeIdx + 1;
+      continue;
+     }
+    }
+   }
+   out += '$';
+   i += 1;
+   continue;
+  }
+
+  if (src[i] === '\\' && src[i + 1] === '[' && !isEscaped(i)) {
+   let j = i + 2;
+   let closeIdx = -1;
+   while (j < n - 1) {
+    if (src[j] === '\\' && src[j + 1] === ']' && !isEscaped(j)) { closeIdx = j; break; }
+    j++;
+   }
+   if (closeIdx !== -1 && emitDisplay(src.slice(i + 2, closeIdx), closeIdx + 2)) {
+    i = closeIdx + 2;
+    continue;
+   }
+   out += '\\[';
+   i += 2;
+   continue;
+  }
+
+  if (src[i] === '\\' && src[i + 1] === '(' && !isEscaped(i)) {
+   let j = i + 2;
+   let closeIdx = -1;
+   while (j < n - 1) {
+    if (src[j] === '\n' && src[j + 1] === '\n') break;
+    if (src[j] === '\\' && src[j + 1] === ')' && !isEscaped(j)) { closeIdx = j; break; }
+    j++;
+   }
+   if (closeIdx !== -1) {
+    const body = src.slice(i + 2, closeIdx).trim();
+    if (body) {
+     out += '$' + body + '$';
+     i = closeIdx + 2;
+     continue;
+    }
+   }
+   out += '\\(';
+   i += 2;
+   continue;
+  }
+
+  if (src[i] === '\\' && src.startsWith('\\begin{', i) && !isEscaped(i)) {
+   const m = BARE_ENV_RE.exec(src.slice(i, i + 40));
+   if (m) {
+    const endTag = '\\end{' + m[1] + '}';
+    const endIdx = src.indexOf(endTag, i + m[0].length);
+    if (endIdx !== -1) {
+     const fullEnd = endIdx + endTag.length;
+     if (emitDisplay(src.slice(i, fullEnd), fullEnd)) {
+      i = fullEnd;
+      continue;
+     }
+    }
+   }
+  }
+
+  out += src[i++];
+ }
+ return out;
+}
+
+/* Inline Interactive Widgets for Qwen Veil:
+   - ```simulation / ```widget / ```interactive : offline-sandboxed HTML/CSS/Canvas/SVG/JS simulations
+   - ```quiz / ```test                          : interactive single/multi-choice quiz cards with KaTeX
+   - ```flashcards / ```cards                   : interactive flip-card study decks with mastery tracking
+   - ```svg                                     : script-disabled inline SVG diagram viewer with zoom/backdrop */
+if (typeof document !== 'undefined' && !document.getElementById('veil-widgets-css')) {
+ const wst = document.createElement('style');
+ wst.id = 'veil-widgets-css';
+ wst.textContent = `
+.veil-w-card{margin:14px 0;border:1px solid var(--border,#2f313a);border-radius:12px;background:color-mix(in srgb,var(--card,var(--background,#141418)) 96%,var(--foreground,#fff) 4%);overflow:hidden;box-shadow:0 4px 18px rgba(0,0,0,.16);font-family:var(--font-sans,system-ui,-apple-system,sans-serif)}
+.veil-w-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;border-bottom:1px solid var(--border,#2f313a);background:color-mix(in srgb,var(--secondary,#1f2028) 65%,transparent);flex-wrap:wrap}
+.veil-w-title-wrap{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
+.veil-w-title{font-size:12.5px;font-weight:600;color:var(--foreground,#f4f4f6);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.veil-w-pill{font-size:10.5px;font-weight:500;padding:2px 7px;border-radius:999px;border:1px solid var(--border,#2f313a);color:var(--muted-foreground,#a1a1aa);background:color-mix(in srgb,var(--background,#121216) 75%,transparent);white-space:nowrap}
+.veil-w-actions{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.veil-w-btn{display:inline-flex;align-items:center;gap:4px;height:26px;padding:0 9px;border-radius:7px;border:1px solid var(--border,#2f313a);background:transparent;color:var(--muted-foreground,#a1a1aa);font:500 11.5px var(--font-sans,system-ui,sans-serif);cursor:pointer;white-space:nowrap;transition:background .12s,color .12s,border-color .12s}
+.veil-w-btn:hover:not(:disabled){background:var(--accent,#272834);color:var(--foreground,#fafafa)}
+.veil-w-btn[data-active="true"]{background:color-mix(in srgb,var(--primary,#a78bfa) 18%,transparent);color:var(--foreground,#fafafa);border-color:color-mix(in srgb,var(--primary,#a78bfa) 50%,var(--border,#2f313a))}
+.veil-w-btn:disabled{opacity:.42;cursor:default}
+.veil-w-primary{background:var(--primary,#8b5cf6);color:var(--primary-foreground,#fff);border-color:transparent}
+.veil-w-primary:hover:not(:disabled){opacity:.92;background:var(--primary,#8b5cf6);color:var(--primary-foreground,#fff)}
+.veil-w-iframe{display:block;width:100%;border:0;background:transparent}
+.veil-w-code{margin:0;padding:12px 14px;max-height:420px;overflow:auto;font:12px/1.55 var(--font-mono,ui-monospace,Consolas,monospace);color:var(--foreground,#e4e4e7);background:color-mix(in srgb,var(--background,#0e0e12) 92%,#000 8%);white-space:pre;tab-size:2}
+.veil-w-streaming{display:flex;align-items:center;gap:10px;padding:18px 16px;color:var(--muted-foreground,#a1a1aa);font-size:13px}
+.veil-w-spin{width:15px;height:15px;border-radius:50%;border:2px solid var(--border,#333);border-top-color:var(--foreground,#eee);animation:veil-w-rot .75s linear infinite;flex-shrink:0}
+@keyframes veil-w-rot{to{transform:rotate(360deg)}}
+.veil-w-modal{position:fixed;inset:0;z-index:2147483645;background:rgba(0,0,0,.72);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:20px}
+.veil-w-modal-inner{width:min(1180px,94vw);height:min(860px,88vh);display:flex;flex-direction:column;border-radius:14px;border:1px solid var(--border,#333);background:var(--background,#121216);overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,.6)}
+.veil-w-body{padding:16px 18px}
+.veil-w-prog-track{height:4px;background:color-mix(in srgb,var(--border,#2f313a) 80%,transparent);overflow:hidden}
+.veil-w-prog-fill{height:100%;background:var(--primary,#8b5cf6);transition:width .22s ease}
+.veil-w-qtext{font-size:15px;font-weight:500;line-height:1.55;color:var(--foreground,#fafafa);margin-bottom:14px}
+.veil-w-qtext p:first-child,.veil-w-opt-text p:first-child,.veil-w-expl p:first-child,.veil-w-fc-content p:first-child{margin-top:0}
+.veil-w-qtext p:last-child,.veil-w-opt-text p:last-child,.veil-w-expl p:last-child,.veil-w-fc-content p:last-child{margin-bottom:0}
+.veil-w-opts{display:flex;flex-direction:column;gap:8px}
+.veil-w-opt{display:flex;align-items:flex-start;gap:10px;width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--border,#2f313a);background:color-mix(in srgb,var(--background,#121216) 70%,transparent);color:var(--foreground,#f4f4f6);text-align:left;cursor:pointer;font-size:13.5px;line-height:1.45;transition:background .12s,border-color .12s,transform .08s}
+.veil-w-opt:hover:not(:disabled){background:color-mix(in srgb,var(--accent,#272834) 70%,transparent);border-color:color-mix(in srgb,var(--primary,#8b5cf6) 45%,var(--border,#2f313a))}
+.veil-w-opt:disabled{cursor:default}
+.veil-w-opt[data-state="selected"]{border-color:var(--primary,#8b5cf6);background:color-mix(in srgb,var(--primary,#8b5cf6) 14%,transparent)}
+.veil-w-opt[data-state="correct"]{border-color:#22c55e;background:color-mix(in srgb,#22c55e 14%,transparent)}
+.veil-w-opt[data-state="wrong"]{border-color:#ef4444;background:color-mix(in srgb,#ef4444 14%,transparent)}
+.veil-w-opt-key{width:24px;height:24px;border-radius:6px;border:1px solid var(--border,#3b3d4a);display:inline-flex;align-items:center;justify-content:center;font-size:11.5px;font-weight:700;flex-shrink:0;color:var(--muted-foreground,#a1a1aa);margin-top:1px}
+.veil-w-opt[data-state="correct"] .veil-w-opt-key{background:#22c55e;color:#052e16;border-color:#22c55e}
+.veil-w-opt[data-state="wrong"] .veil-w-opt-key{background:#ef4444;color:#fff;border-color:#ef4444}
+.veil-w-opt[data-state="selected"] .veil-w-opt-key{background:var(--primary,#8b5cf6);color:#fff;border-color:var(--primary,#8b5cf6)}
+.veil-w-opt-text{flex:1;min-width:0}
+.veil-w-expl{margin-top:12px;padding:11px 13px;border-radius:10px;border:1px solid var(--border,#2f313a);background:color-mix(in srgb,var(--secondary,#1d1e26) 80%,transparent);font-size:13px;line-height:1.5;color:var(--foreground,#e4e4e7)}
+.veil-w-expl[data-tone="ok"]{border-color:color-mix(in srgb,#22c55e 45%,var(--border,#2f313a))}
+.veil-w-expl[data-tone="bad"]{border-color:color-mix(in srgb,#ef4444 45%,var(--border,#2f313a))}
+.veil-w-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:14px;padding-top:12px;border-top:1px solid var(--border,#2f313a);flex-wrap:wrap}
+.veil-w-dots{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.veil-w-dot{width:24px;height:24px;border-radius:999px;border:1px solid var(--border,#333);background:transparent;color:var(--muted-foreground,#a1a1aa);font-size:11px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
+.veil-w-dot[data-cur="true"]{border-color:var(--primary,#8b5cf6);color:var(--foreground,#fff);box-shadow:0 0 0 2px color-mix(in srgb,var(--primary,#8b5cf6) 28%,transparent)}
+.veil-w-dot[data-res="ok"]{background:color-mix(in srgb,#22c55e 22%,transparent);border-color:#22c55e;color:#4ade80}
+.veil-w-dot[data-res="bad"]{background:color-mix(in srgb,#ef4444 22%,transparent);border-color:#ef4444;color:#f87171}
+.veil-w-fc-stage{min-height:190px;padding:24px 22px;border-radius:12px;border:1px solid var(--border,#2f313a);background:color-mix(in srgb,var(--background,#111217) 84%,var(--primary,#8b5cf6) 4%);cursor:pointer;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;position:relative;transition:border-color .15s,background .15s;user-select:none}
+.veil-w-fc-stage:hover{border-color:color-mix(in srgb,var(--primary,#8b5cf6) 55%,var(--border,#2f313a))}
+.veil-w-fc-stage[data-flipped="true"]{background:color-mix(in srgb,var(--secondary,#1d1e26) 86%,var(--primary,#8b5cf6) 6%)}
+.veil-w-fc-label{position:absolute;top:10px;left:14px;font-size:10.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted-foreground,#9ca3af)}
+.veil-w-fc-tap{position:absolute;bottom:10px;right:14px;font-size:11px;color:var(--muted-foreground,#9ca3af);opacity:.8}
+.veil-w-fc-content{font-size:15.5px;line-height:1.55;color:var(--foreground,#fafafa);max-width:640px;width:100%;padding:12px 0;user-select:text}
+.veil-w-svg-wrap{display:flex;align-items:center;justify-content:center;overflow:auto;padding:12px;min-height:180px;max-height:560px}
+ `;
+ (document.head || document.documentElement).appendChild(wst);
+}
+
+const VEIL_SIM_LANGS = new Set(['simulation', 'sim', 'widget', 'interactive', 'interactive-html', 'html-widget', 'live-html']);
+const VEIL_QUIZ_LANGS = new Set(['quiz', 'test', 'mcq']);
+const VEIL_CARD_LANGS = new Set(['flashcards', 'flashcard', 'cards']);
+const VEIL_SIM_CSP = "default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data:; frame-src 'none';";
+const VEIL_SVG_CSP = "default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src data:;";
+
+const VEIL_OFFLINE_LIBS = {
+ three: {
+  file: 'three.min.js', label: 'Three.js',
+  cdnRe: /<script\b[^>]*\bsrc\s*=\s*["'][^"']*(?:three(?:\.min|\.module|\.cjs)?\.js|OrbitControls\.js|\/three(?:@[^/"']+)?\/?)[^"']*["'][^>]*>\s*<\/script>/gi,
+  usageRe: /\bTHREE\s*\./,
+ },
+ d3: {
+  file: 'd3.min.js', label: 'D3.js',
+  cdnRe: /<script\b[^>]*\bsrc\s*=\s*["'][^"']*\/d3(?:\.v\d+|@[^/"']+)?(?:\/[^"']*)?(?:\.min)?\.js[^"']*["'][^>]*>\s*<\/script>/gi,
+  usageRe: /\bd3\s*\./,
+ },
+ chart: {
+  file: 'chart.min.js', label: 'Chart.js',
+  cdnRe: /<script\b[^>]*\bsrc\s*=\s*["'][^"']*chart(?:\.js|@[^/"']+|\.umd|\.min)[^"']*["'][^>]*>\s*<\/script>/gi,
+  usageRe: /\bnew\s+Chart\s*\(/,
+ },
+ matter: {
+  file: 'matter.min.js', label: 'Matter.js',
+  cdnRe: /<script\b[^>]*\bsrc\s*=\s*["'][^"']*matter(?:-js|@[^/"']+|\.min)[^"']*["'][^>]*>\s*<\/script>/gi,
+  usageRe: /\bMatter\s*\./,
+ },
+ lucide: {
+  file: 'lucide.min.js', label: 'Lucide',
+  cdnRe: /<script\b[^>]*\bsrc\s*=\s*["'][^"']*lucide[^"']*["'][^>]*>\s*<\/script>/gi,
+  usageRe: /\blucide\s*\./,
+ },
+};
+const VEIL_LIB_ALIASES = { 'three.js': 'three', threejs: 'three', 'd3.js': 'd3', d3js: 'd3', 'chart.js': 'chart', chartjs: 'chart', 'matter.js': 'matter', 'matter-js': 'matter', matterjs: 'matter', 'lucide-icons': 'lucide' };
+const veilLibCache = new Map();
+
+function veilDetectSimLibs(code) {
+ const s = String(code || '');
+ const found = new Set();
+ const mComment = /<!--\s*libs?\s*:\s*([^-]{1,160})-->/i.exec(s);
+ if (mComment) {
+  for (const raw of mComment[1].split(/[,\s]+/)) {
+   const k = raw.trim().toLowerCase();
+   const key = VEIL_OFFLINE_LIBS[k] ? k : VEIL_LIB_ALIASES[k];
+   if (key) found.add(key);
+  }
+ }
+ for (const [key, cfg] of Object.entries(VEIL_OFFLINE_LIBS)) {
+  cfg.cdnRe.lastIndex = 0;
+  if (cfg.cdnRe.test(s) || cfg.usageRe.test(s)) found.add(key);
+  cfg.cdnRe.lastIndex = 0;
+ }
+ return [...found];
+}
+
+async function veilLoadOfflineLib(key) {
+ const cfg = VEIL_OFFLINE_LIBS[key];
+ if (!cfg) return '';
+ if (veilLibCache.has(key)) return veilLibCache.get(key);
+ const url = (typeof location !== 'undefined' ? location.origin : '') + '/assets/veil-libs/' + cfg.file;
+ const p = fetch(url, { cache: 'no-cache' })
+  .then(async (r) => {
+   if (!r.ok) return '';
+   const ct = (r.headers?.get?.('content-type') || '').toLowerCase();
+   if (ct.includes('text/html')) return '';
+   const txt = await r.text();
+   if (!txt || /^\s*</.test(txt)) return '';
+   return txt;
+  })
+  .catch(() => '');
+ veilLibCache.set(key, p);
+ p.then((txt) => { if (!txt && veilLibCache.get(key) === p) veilLibCache.delete(key); });
+ return p;
+}
+
+function veilRichText(text) {
+ const s = String(text ?? '');
+ if (!s) return null;
+ if (typeof VEIL_RICH_MD === 'function' || (typeof VEIL_RICH_MD === 'object' && VEIL_RICH_MD)) {
+  return VEIL_JSX.jsx(VEIL_RICH_MD, { content: s, tableMode: 'basic' });
+ }
+ return s;
+}
+
+function veilCopyText(text, setCopied) {
+ try {
+  navigator.clipboard?.writeText?.(String(text || '')).then(() => {
+   setCopied(true);
+   setTimeout(() => setCopied(false), 1400);
+  }).catch(() => {});
+ } catch {}
+}
+
+// Repair single-backslash LaTeX macros inside JSON strings (e.g. "\frac", "\times", "\sqrt", "\theta", "\boxed")
+// without disturbing already-escaped "\\frac", real newlines "\n", quotes "\"", or unicode "\uXXXX".
+function veilRepairJsonLatex(s) {
+ const LATEX_TRN_RE = /^(?:times|theta|tan|tanh|tau|text|textbf|textit|textrm|texttt|tfrac|tilde|to|top|tag|triangle|therefore|right|rightarrow|Rightarrow|rho|rangle|rceil|rfloor|rm|neq|ne|nabla|neg|not|notin|nu|nless|ngtr|nmid)(?![A-Za-z])/;
+ let out = '';
+ let inStr = false;
+ for (let i = 0; i < s.length; i++) {
+  const ch = s[i];
+  if (!inStr) {
+   if (ch === '"') inStr = true;
+   out += ch;
+   continue;
+  }
+  if (ch === '"') {
+   inStr = false;
+   out += ch;
+   continue;
+  }
+  if (ch === '\\' && i + 1 < s.length) {
+   const nx = s[i + 1];
+   if (nx === '\\' || nx === '"' || nx === '/') {
+    out += '\\' + nx;
+    i++;
+    continue;
+   }
+   if (nx === 'u' && /^[0-9a-fA-F]{4}/.test(s.slice(i + 2, i + 6))) {
+    out += s.slice(i, i + 6);
+    i += 5;
+    continue;
+   }
+   // Never treat \b or \f in quiz/flashcard text as ASCII backspace/formfeed; always LaTeX (\boxed, \beta, \begin, \frac)
+   if (nx === 'b' || nx === 'f') {
+    out += '\\\\' + nx;
+    i++;
+    continue;
+   }
+   if (nx === 't' || nx === 'r' || nx === 'n') {
+    if (LATEX_TRN_RE.test(s.slice(i + 1, i + 20))) {
+     out += '\\\\' + nx;
+     i++;
+     continue;
+    }
+    out += '\\' + nx;
+    i++;
+    continue;
+   }
+   // Any other single-escaped char (\s, \l, \a, \c, \i, \m, \p, \(, \), \[, \], etc.) is invalid JSON -> double-escape it
+   out += '\\\\' + nx;
+   i++;
+   continue;
+  }
+  out += ch;
+ }
+ return out;
+}
+
+function veilParseLooseJson(raw) {
+ const s = String(raw || '').trim();
+ if (!s) return null;
+ const stripped = s.replace(/^```[a-z0-9_-]*\s*/i, '').replace(/\s*```$/, '');
+ const repaired = veilRepairJsonLatex(stripped);
+ for (const cand of [repaired, repaired.replace(/,\s*([}\]])/g, '$1'), stripped, stripped.replace(/,\s*([}\]])/g, '$1')]) {
+  try { return JSON.parse(cand); } catch {}
+ }
+ return null;
+}
+
+function veilExtractHtmlTitle(code, fallback) {
+ const mTitle = /<title[^>]*>([^<]{1,80})<\/title>/i.exec(code);
+ if (mTitle && mTitle[1].trim()) return mTitle[1].trim();
+ const mComment = /<!--\s*title\s*:\s*([^-]{1,80})-->/i.exec(code);
+ if (mComment && mComment[1].trim()) return mComment[1].trim();
+ const mH = /<h[1-3][^>]*>([^<]{1,80})<\/h[1-3]>/i.exec(code);
+ if (mH && mH[1].trim()) return mH[1].trim();
+ return fallback;
+}
+
+function veilBuildSandboxedSimDoc(rawCode, wid, isDark, libBundles = []) {
+ let stripped = String(rawCode || '')
+  .replace(/<meta\b(?=[^>]*\bhttp-equiv\s*=\s*["']?(?:Content-Security-Policy|refresh)["']?)[^>]*>/gi, '')
+  .replace(/<base\b[^>]*>/gi, '');
+ // Strip external CDN <script src="http..."> and <link rel="stylesheet" href="http..."> (replaced by local offline libs when known)
+ for (const cfg of Object.values(VEIL_OFFLINE_LIBS)) {
+  cfg.cdnRe.lastIndex = 0;
+  stripped = stripped.replace(cfg.cdnRe, '');
+  cfg.cdnRe.lastIndex = 0;
+ }
+ stripped = stripped
+  .replace(/<script\b[^>]*\bsrc\s*=\s*["']https?:\/\/[^"']*["'][^>]*>\s*<\/script>/gi, '')
+  .replace(/<link\b[^>]*\bhref\s*=\s*["']https?:\/\/[^"']*["'][^>]*>/gi, '');
+
+ const themeCss = isDark
+  ? ':root{color-scheme:dark;--bg:#121318;--surface:#1a1c24;--card:#1e202b;--fg:#f4f4f6;--muted:#a1a1aa;--border:#2e3140;--accent:#8b5cf6;--accent-soft:rgba(139,92,246,.18);--success:#22c55e;--danger:#ef4444}'
+  : ':root{color-scheme:light;--bg:#f8f9fb;--surface:#ffffff;--card:#ffffff;--fg:#18181b;--muted:#64748b;--border:#e2e8f0;--accent:#6d28d9;--accent-soft:rgba(109,40,217,.12);--success:#16a34a;--danger:#dc2626}';
+ const baseCss = themeCss + 'html,body{margin:0;padding:0;height:auto;min-height:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;overflow-x:hidden}*,*::before,*::after{box-sizing:border-box}button,select,input{font:inherit;color:inherit}button{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:6px 12px;cursor:pointer}button:hover{border-color:var(--accent)}input[type="range"]{accent-color:var(--accent)}canvas,svg{max-width:100%}#veil-sim-err{display:none;position:fixed;left:10px;right:10px;bottom:10px;z-index:99999;padding:8px 12px;border-radius:8px;border:1px solid #ef4444;background:rgba(30,14,18,.94);color:#fca5a5;font:12px/1.4 ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}';
+ const pauseShim = `<script>(function(){var id=${JSON.stringify(wid)};var origRaf=window.requestAnimationFrame?window.requestAnimationFrame.bind(window):null;var origCaf=window.cancelAnimationFrame?window.cancelAnimationFrame.bind(window):null;var origSI=window.setInterval?window.setInterval.bind(window):null;var origNow=(window.performance&&window.performance.now)?window.performance.now.bind(window.performance):function(){return Date.now();};var paused=false,pauseAt=0,pausedMs=0,nextId=1;var rafQ=new Map(),activeRaf=new Map();function runQueued(fid,cb){if(!origRaf)return;var hid=origRaf(function(ts){activeRaf.delete(fid);if(paused){rafQ.set(fid,cb);return;}cb(Math.max(0,ts-pausedMs));});activeRaf.set(fid,hid);}if(origRaf){window.requestAnimationFrame=function(cb){if(typeof cb!=='function')return 0;var fid=nextId++;if(paused){rafQ.set(fid,cb);return fid;}runQueued(fid,cb);return fid;};window.cancelAnimationFrame=function(fid){rafQ.delete(fid);var hid=activeRaf.get(fid);if(hid!==undefined){activeRaf.delete(fid);origCaf&&origCaf(hid);}};}if(origSI){window.setInterval=function(fn,ms){var rest=Array.prototype.slice.call(arguments,2);return origSI(function(){if(paused)return;if(typeof fn==='function')fn.apply(window,rest);},ms);};}window.addEventListener('message',function(ev){var d=ev.data;if(!d||d.type!=='veilSimPause'||d.wid!==id)return;var want=!!d.paused;if(want===paused)return;paused=want;if(paused){pauseAt=origNow();}else{if(pauseAt>0){pausedMs+=Math.max(0,origNow()-pauseAt);pauseAt=0;}var pending=Array.from(rafQ.entries());rafQ.clear();for(var i=0;i<pending.length;i++)runQueued(pending[i][0],pending[i][1]);}});})();<\/script>`;
+ const libScripts = (libBundles || [])
+  .filter((src) => typeof src === 'string' && src.length > 0)
+  .map((src) => `<script>${src.replace(/<\/script>/gi, '<\\/script>')}<\/script>`)
+  .join('');
+ const runtimeHelper = `<script>(function(){var id=${JSON.stringify(wid)};var last=0,bumps=0;function showErr(msg){try{var el=document.getElementById('veil-sim-err');if(!el){el=document.createElement('div');el.id='veil-sim-err';(document.body||document.documentElement).appendChild(el);}el.textContent='Simulation error: '+msg;el.style.display='block';}catch(e){}}window.addEventListener('error',function(ev){showErr((ev.message||'Runtime error')+(ev.lineno?' (line '+ev.lineno+')':''));});window.addEventListener('unhandledrejection',function(ev){showErr(ev.reason&&(ev.reason.message||String(ev.reason))||'Unhandled rejection');});function measure(){var b=document.body;if(!b)return 0;var maxB=0;var ch=b.children;for(var i=0;i<ch.length;i++){var el=ch[i];if(el.id==='veil-sim-err'||el.tagName==='SCRIPT'||el.tagName==='STYLE')continue;var r=el.getBoundingClientRect();if(r.height>0&&r.bottom>maxB)maxB=r.bottom;}var cs=getComputedStyle(b);var pb=parseFloat(cs.paddingBottom)||0;var calc=Math.ceil(maxB+pb);return calc>40?calc:Math.ceil(b.scrollHeight);}function send(){try{var h=measure();if(h>0&&Math.abs(h-last)>4&&bumps<25){bumps++;last=h;parent.postMessage({type:'veilWidgetHeight',wid:id,height:h},'*');}}catch(e){}}if(typeof ResizeObserver==='function'){try{new ResizeObserver(send).observe(document.documentElement);}catch(e){}}window.addEventListener('load',function(){send();setTimeout(send,150);setTimeout(send,500);});setInterval(send,700);send();})();<\/script>`;
+ const headInject = `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${VEIL_SIM_CSP}"><style>${baseCss}</style>${pauseShim}${libScripts}`;
+ if (/<head\b[^>]*>/i.test(stripped)) {
+  const withHead = stripped.replace(/<head\b[^>]*>/i, (m) => m + headInject);
+  return /<\/body>/i.test(withHead) ? withHead.replace(/<\/body>/i, runtimeHelper + '</body>') : (withHead + runtimeHelper);
+ }
+ if (/<html\b[^>]*>/i.test(stripped)) {
+  return stripped.replace(/<html\b[^>]*>/i, (m) => m + `<head>${headInject}</head>`) + runtimeHelper;
+ }
+ return `<!doctype html><html><head>${headInject}</head><body style="padding:16px">${stripped}${runtimeHelper}</body></html>`;
+}
+
+function veilEnsureSvgViewBox(rawSvg) {
+ const s = String(rawSvg || '');
+ return s.replace(/<svg\b([^>]*)>/i, (full, attrs) => {
+  if (/\bviewBox\s*=/i.test(attrs)) return full;
+  const mw = /\bwidth\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']/i.exec(attrs);
+  const mh = /\bheight\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']/i.exec(attrs);
+  if (mw && mh) {
+   const w = parseFloat(mw[1]), h = parseFloat(mh[1]);
+   if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+    return `<svg${attrs} viewBox="0 0 ${w} ${h}">`;
+   }
+  }
+  return full;
+ });
+}
+
+function veilExtractSvgAspectHeight(rawSvg) {
+ const normalized = veilEnsureSvgViewBox(rawSvg);
+ const mVb = /viewBox\s*=\s*["']\s*[-+]?[\d.]+\s+[-+]?[\d.]+\s+([\d.]+)\s+([\d.]+)\s*["']/i.exec(normalized);
+ if (mVb) {
+  const w = parseFloat(mVb[1]), h = parseFloat(mVb[2]);
+  if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+   return Math.max(200, Math.min(600, Math.round(700 * (h / w)) + 32));
+  }
+ }
+ return 380;
+}
+
+function veilBuildSvgDoc(rawSvg, darkBg, zoom = 100) {
+ const safeSvg = veilEnsureSvgViewBox(rawSvg)
+  .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+  .replace(/<foreignObject\b[\s\S]*?<\/foreignObject>/gi, '');
+ const bg = darkBg ? '#121318' : '#ffffff';
+ const fg = darkBg ? '#f4f4f6' : '#18181b';
+ const z = Math.max(50, Math.min(250, Number(zoom) || 100));
+ const svgRule = z <= 100
+  ? `width:${z}%;max-width:100%;max-height:100%;height:auto;display:block;margin:auto`
+  : `width:${z}%;max-width:none;height:auto;display:block;margin:auto`;
+ return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${VEIL_SVG_CSP}"><style>html,body{margin:0;padding:14px;width:100%;min-height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;background:${bg};color:${fg};overflow:auto}svg{${svgRule}}svg text,svg tspan{font-family:system-ui,-apple-system,"Segoe UI",sans-serif}</style></head><body>${safeSvg}</body></html>`;
+}
+
+function VeilStreamingCard({ label, code }) {
+ const lines = String(code || '').split('\n').length;
+ return VEIL_JSX.jsxs('div', {
+  className: 'veil-w-card',
+  children: [
+   VEIL_JSX.jsxs('div', {
+    className: 'veil-w-head',
+    children: [
+     VEIL_JSX.jsxs('div', {
+      className: 'veil-w-title-wrap',
+      children: [
+       VEIL_JSX.jsx('span', { className: 'veil-w-title', children: label }),
+       VEIL_JSX.jsx('span', { className: 'veil-w-pill', children: `${lines} lines` }),
+      ],
+     }),
+    ],
+   }),
+   VEIL_JSX.jsxs('div', {
+    className: 'veil-w-streaming',
+    children: [
+     VEIL_JSX.jsx('span', { className: 'veil-w-spin' }),
+     VEIL_JSX.jsx('span', { children: `Building ${label.toLowerCase()}…` }),
+    ],
+   }),
+  ],
+ });
+}
+
+function VeilSimulationWidget({ code, theme }) {
+ const [mode, setMode] = VEIL_REACT.useState('preview');
+ const [runKey, setRunKey] = VEIL_REACT.useState(0);
+ const [height, setHeight] = VEIL_REACT.useState(400);
+ const [expanded, setExpanded] = VEIL_REACT.useState(false);
+ const [copied, setCopied] = VEIL_REACT.useState(false);
+ const [manualPaused, setManualPaused] = VEIL_REACT.useState(false);
+ const [offscreen, setOffscreen] = VEIL_REACT.useState(false);
+ const [docHidden, setDocHidden] = VEIL_REACT.useState(() => (typeof document !== 'undefined' ? !!document.hidden : false));
+ const cardRef = VEIL_REACT.useRef(null);
+ const iframeRef = VEIL_REACT.useRef(null);
+ const modalIframeRef = VEIL_REACT.useRef(null);
+ const widRef = VEIL_REACT.useRef('vw-' + Math.random().toString(36).slice(2, 10));
+ const isDark = theme !== 'light';
+ const title = VEIL_REACT.useMemo(() => veilExtractHtmlTitle(code, 'Interactive simulation'), [code]);
+ const neededLibs = VEIL_REACT.useMemo(() => veilDetectSimLibs(code), [code]);
+ const neededKey = neededLibs.join(',');
+ const [libState, setLibState] = VEIL_REACT.useState(() => ({ ready: neededLibs.length === 0, bundles: [], missing: [] }));
+
+ VEIL_REACT.useEffect(() => {
+  if (!neededLibs.length) {
+   setLibState({ ready: true, bundles: [], missing: [] });
+   return;
+  }
+  let cancelled = false;
+  setLibState((prev) => (prev.ready && prev.key === neededKey && prev.missing.length === 0 ? prev : { ready: false, bundles: [], missing: [], key: neededKey }));
+  Promise.all(neededLibs.map((k) => veilLoadOfflineLib(k))).then((bundles) => {
+   if (cancelled) return;
+   const missing = neededLibs.filter((_, idx) => !bundles[idx]);
+   setLibState({ ready: true, bundles, missing, key: neededKey });
+  });
+  return () => { cancelled = true; };
+ }, [neededKey, runKey]);
+
+ const srcDoc = VEIL_REACT.useMemo(
+  () => (libState.ready ? veilBuildSandboxedSimDoc(code, widRef.current, isDark, libState.bundles) : ''),
+  [code, isDark, libState]
+ );
+ const inlinePaused = manualPaused || offscreen || docHidden || expanded;
+ const modalPaused = manualPaused || docHidden;
+ const sendPause = VEIL_REACT.useCallback((el, paused) => {
+  try { el?.contentWindow?.postMessage({ type: 'veilSimPause', wid: widRef.current, paused: !!paused }, '*'); } catch {}
+ }, []);
+
+ VEIL_REACT.useEffect(() => {
+  const el = cardRef.current;
+  if (!el || typeof IntersectionObserver !== 'function') return;
+  const obs = new IntersectionObserver((entries) => {
+   const entry = entries[0];
+   if (entry) setOffscreen(!entry.isIntersecting);
+  }, { threshold: 0.02 });
+  obs.observe(el);
+  return () => obs.disconnect();
+ }, []);
+
+ VEIL_REACT.useEffect(() => {
+  if (typeof document === 'undefined') return;
+  const onVis = () => setDocHidden(!!document.hidden);
+  document.addEventListener('visibilitychange', onVis);
+  return () => document.removeEventListener('visibilitychange', onVis);
+ }, []);
+
+ VEIL_REACT.useEffect(() => { sendPause(iframeRef.current, inlinePaused); }, [inlinePaused, sendPause, runKey, mode, libState.ready]);
+ VEIL_REACT.useEffect(() => { if (expanded) sendPause(modalIframeRef.current, modalPaused); }, [expanded, modalPaused, sendPause, runKey, libState.ready]);
+
+ const libBadge = !neededLibs.length
+  ? 'Interactive · Offline'
+  : (libState.ready && libState.missing.length
+   ? 'Missing offline lib: ' + libState.missing.map((k) => VEIL_OFFLINE_LIBS[k]?.label || k).join(', ')
+   : 'Offline · ' + neededLibs.map((k) => VEIL_OFFLINE_LIBS[k]?.label || k).join(' + '));
+
+ VEIL_REACT.useEffect(() => {
+  const onMsg = (ev) => {
+   const data = ev.data;
+   if (!data || data.type !== 'veilWidgetHeight' || data.wid !== widRef.current) return;
+   if (iframeRef.current && ev.source !== iframeRef.current.contentWindow) return;
+   const h = Number(data.height);
+   if (Number.isFinite(h) && h >= 120) setHeight(Math.max(220, Math.min(760, Math.ceil(h) + 8)));
+  };
+  window.addEventListener('message', onMsg);
+  return () => window.removeEventListener('message', onMsg);
+ }, []);
+
+ VEIL_REACT.useEffect(() => {
+  if (!expanded) return;
+  const onKey = (ev) => { if (ev.key === 'Escape') setExpanded(false); };
+  window.addEventListener('keydown', onKey);
+  return () => window.removeEventListener('keydown', onKey);
+ }, [expanded]);
+
+ const header = (inModal) => VEIL_JSX.jsxs('div', {
+  className: 'veil-w-head',
+  children: [
+   VEIL_JSX.jsxs('div', {
+    className: 'veil-w-title-wrap',
+    children: [
+     VEIL_JSX.jsx('span', { className: 'veil-w-title', title, children: title }),
+     VEIL_JSX.jsx('span', { className: 'veil-w-pill', children: libBadge }),
+     manualPaused ? VEIL_JSX.jsx('span', { className: 'veil-w-pill', children: 'Paused' }) : null,
+    ],
+   }),
+   VEIL_JSX.jsxs('div', {
+    className: 'veil-w-actions',
+    children: [
+     VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', 'data-active': String(manualPaused), onClick: () => setManualPaused((p) => !p), title: manualPaused ? 'Resume animation loop' : 'Pause animation loop to save CPU/GPU', children: manualPaused ? 'Resume' : 'Pause' }),
+     VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: () => { setManualPaused(false); setRunKey((k) => k + 1); }, title: 'Restart simulation', children: 'Reset' }),
+     !inModal ? VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', 'data-active': String(mode === 'code'), onClick: () => setMode((m) => m === 'preview' ? 'code' : 'preview'), children: mode === 'code' ? 'Preview' : 'Code' }) : null,
+     VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: () => veilCopyText(code, setCopied), children: copied ? 'Copied' : 'Copy' }),
+     VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: () => setExpanded((e) => !e), children: inModal ? 'Close' : 'Expand' }),
+    ],
+   }),
+  ],
+ });
+
+ const modal = expanded && libState.ready && typeof document !== 'undefined' ? VEIL_DOM.createPortal(
+  VEIL_JSX.jsx('div', {
+   className: 'veil-w-modal',
+   onClick: (ev) => { if (ev.target === ev.currentTarget) setExpanded(false); },
+   children: VEIL_JSX.jsxs('div', {
+    className: 'veil-w-modal-inner',
+    children: [
+     header(true),
+     VEIL_JSX.jsx('iframe', {
+      ref: modalIframeRef,
+      className: 'veil-w-iframe',
+      style: { flex: '1 1 0', height: '100%' },
+      title,
+      sandbox: 'allow-scripts',
+      referrerPolicy: 'no-referrer',
+      onLoad: () => sendPause(modalIframeRef.current, modalPaused),
+      srcDoc,
+     }, 'm-' + runKey),
+    ],
+   }),
+  }),
+  document.body
+ ) : null;
+
+ return VEIL_JSX.jsxs('div', {
+  ref: cardRef,
+  className: 'veil-w-card',
+  children: [
+   header(false),
+   mode === 'code'
+    ? VEIL_JSX.jsx('pre', { className: 'veil-w-code', children: code })
+    : (!libState.ready
+     ? VEIL_JSX.jsxs('div', { className: 'veil-w-streaming', children: [VEIL_JSX.jsx('span', { className: 'veil-w-spin' }), VEIL_JSX.jsx('span', { children: 'Loading local offline libraries…' })] })
+     : VEIL_JSX.jsx('iframe', {
+      ref: iframeRef,
+      className: 'veil-w-iframe',
+      style: { height: height + 'px' },
+      title,
+      sandbox: 'allow-scripts',
+      referrerPolicy: 'no-referrer',
+      onLoad: () => sendPause(iframeRef.current, inlinePaused),
+      srcDoc,
+     }, 'p-' + runKey)),
+   modal,
+  ],
+ });
+}
+
+function VeilSvgWidget({ code, theme }) {
+ const [mode, setMode] = VEIL_REACT.useState('preview');
+ const [darkBg, setDarkBg] = VEIL_REACT.useState(theme !== 'light');
+ const [zoom, setZoom] = VEIL_REACT.useState(100);
+ const [expanded, setExpanded] = VEIL_REACT.useState(false);
+ const [copied, setCopied] = VEIL_REACT.useState(false);
+ const title = VEIL_REACT.useMemo(() => veilExtractHtmlTitle(code, 'Vector diagram'), [code]);
+ const baseHeight = VEIL_REACT.useMemo(() => veilExtractSvgAspectHeight(code), [code]);
+ const srcDoc = VEIL_REACT.useMemo(() => veilBuildSvgDoc(code, darkBg, zoom), [code, darkBg, zoom]);
+
+ const downloadSvg = () => {
+  try {
+   const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'diagram';
+   const blob = new Blob([String(code || '')], { type: 'image/svg+xml;charset=utf-8' });
+   const url = URL.createObjectURL(blob);
+   const a = document.createElement('a');
+   a.href = url;
+   a.download = slug + '.svg';
+   document.body.appendChild(a);
+   a.click();
+   a.remove();
+   setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch {}
+ };
+
+ VEIL_REACT.useEffect(() => {
+  if (!expanded) return;
+  const onKey = (ev) => { if (ev.key === 'Escape') setExpanded(false); };
+  window.addEventListener('keydown', onKey);
+  return () => window.removeEventListener('keydown', onKey);
+ }, [expanded]);
+
+ const header = (inModal) => VEIL_JSX.jsxs('div', {
+  className: 'veil-w-head',
+  children: [
+   VEIL_JSX.jsxs('div', {
+    className: 'veil-w-title-wrap',
+    children: [
+     VEIL_JSX.jsx('span', { className: 'veil-w-title', title, children: title }),
+     VEIL_JSX.jsx('span', { className: 'veil-w-pill', children: 'Vector SVG' }),
+    ],
+   }),
+   VEIL_JSX.jsxs('div', {
+    className: 'veil-w-actions',
+    children: [
+     VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: () => setZoom((z) => Math.max(50, z - 25)), title: 'Zoom out', children: '−' }),
+     VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: () => setZoom(100), title: 'Reset zoom', children: zoom + '%' }),
+     VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: () => setZoom((z) => Math.min(250, z + 25)), title: 'Zoom in', children: '+' }),
+     VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: () => setDarkBg((d) => !d), title: 'Toggle light/dark backdrop', children: darkBg ? 'Light bg' : 'Dark bg' }),
+     !inModal ? VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', 'data-active': String(mode === 'code'), onClick: () => setMode((m) => m === 'preview' ? 'code' : 'preview'), children: mode === 'code' ? 'Diagram' : 'Code' }) : null,
+     VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: downloadSvg, title: 'Save SVG file', children: 'Save' }),
+     VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: () => veilCopyText(code, setCopied), children: copied ? 'Copied' : 'Copy' }),
+     VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: () => setExpanded((e) => !e), children: inModal ? 'Close' : 'Expand' }),
+    ],
+   }),
+  ],
+ });
+
+ const frameHeight = Math.max(200, Math.min(680, Math.round(baseHeight * Math.min(1.5, Math.max(0.7, zoom / 100)))));
+ const modal = expanded && typeof document !== 'undefined' ? VEIL_DOM.createPortal(
+  VEIL_JSX.jsx('div', {
+   className: 'veil-w-modal',
+   onClick: (ev) => { if (ev.target === ev.currentTarget) setExpanded(false); },
+   children: VEIL_JSX.jsxs('div', {
+    className: 'veil-w-modal-inner',
+    children: [
+     header(true),
+     VEIL_JSX.jsx('iframe', { className: 'veil-w-iframe', style: { flex: '1 1 0', height: '100%' }, title, sandbox: '', referrerPolicy: 'no-referrer', srcDoc }),
+    ],
+   }),
+  }),
+  document.body
+ ) : null;
+
+ return VEIL_JSX.jsxs('div', {
+  className: 'veil-w-card',
+  children: [
+   header(false),
+   mode === 'code'
+    ? VEIL_JSX.jsx('pre', { className: 'veil-w-code', children: code })
+    : VEIL_JSX.jsx('iframe', { className: 'veil-w-iframe', style: { height: Math.max(220, Math.min(720, frameHeight)) + 'px' }, title, sandbox: '', referrerPolicy: 'no-referrer', srcDoc }),
+   modal,
+  ],
+ });
+}
+
+function veilNormalizeQuizData(parsed) {
+ const rawList = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.questions) ? parsed.questions : (Array.isArray(parsed?.items) ? parsed.items : null));
+ if (!rawList || !rawList.length) return null;
+ const title = (typeof parsed?.title === 'string' && parsed.title.trim()) ? parsed.title.trim() : 'Interactive Quiz';
+ const resolveIndex = (val, opts) => {
+  if (typeof val === 'number' && Number.isInteger(val) && val >= 0 && val < opts.length) return val;
+  if (typeof val === 'string') {
+   const t = val.trim();
+   if (/^[A-Za-z]$/.test(t)) {
+    const idx = t.toUpperCase().charCodeAt(0) - 65;
+    if (idx >= 0 && idx < opts.length) return idx;
+   }
+   if (/^\d+$/.test(t)) {
+    const idx = Number(t);
+    if (idx >= 0 && idx < opts.length) return idx;
+   }
+   const exact = opts.findIndex((o) => o.trim().toLowerCase() === t.toLowerCase());
+   if (exact >= 0) return exact;
+  }
+  return -1;
+ };
+ const questions = [];
+ for (const item of rawList) {
+  if (!item || typeof item !== 'object') continue;
+  const qText = String(item.question ?? item.prompt ?? item.q ?? '').trim();
+  const rawOpts = Array.isArray(item.options) ? item.options : (Array.isArray(item.choices) ? item.choices : null);
+  if (!qText || !rawOpts || rawOpts.length < 2) continue;
+  const options = rawOpts.map((o) => (typeof o === 'string' ? o : String(o?.text ?? o?.label ?? o ?? '')));
+  const rawAns = item.answers ?? item.answer ?? item.correct ?? item.correctIndex ?? item.correct_answer;
+  let correctSet = [];
+  if (Array.isArray(rawAns)) {
+   correctSet = [...new Set(rawAns.map((a) => resolveIndex(a, options)).filter((x) => x >= 0))].sort((a, b) => a - b);
+  } else {
+   const one = resolveIndex(rawAns, options);
+   if (one >= 0) correctSet = [one];
+  }
+  if (!correctSet.length) continue;
+  questions.push({
+   question: qText,
+   options,
+   correct: correctSet,
+   multi: Boolean(item.multi || correctSet.length > 1),
+   hint: String(item.hint ?? '').trim(),
+   explanation: String(item.explanation ?? item.rationale ?? '').trim(),
+  });
+ }
+ return questions.length ? { title, questions } : null;
+}
+
+function VeilQuizWidget({ data, rawCode }) {
+ const { title, questions } = data;
+ const [idx, setIdx] = VEIL_REACT.useState(0);
+ const [answers, setAnswers] = VEIL_REACT.useState(() => ({}));
+ const [draftMulti, setDraftMulti] = VEIL_REACT.useState(() => new Set());
+ const [showHint, setShowHint] = VEIL_REACT.useState(false);
+ const [showSummary, setShowSummary] = VEIL_REACT.useState(false);
+ const [showRaw, setShowRaw] = VEIL_REACT.useState(false);
+ const [copied, setCopied] = VEIL_REACT.useState(false);
+
+ const q = questions[idx];
+ const chosen = answers[idx];
+ const isAnswered = Array.isArray(chosen) && chosen.length > 0;
+ const isCorrectFn = (qi) => {
+  const ch = answers[qi];
+  if (!Array.isArray(ch) || !ch.length) return null;
+  const cor = questions[qi].correct;
+  return ch.length === cor.length && cor.every((v, k) => ch[k] === v);
+ };
+ const curResult = isCorrectFn(idx);
+ const answeredCount = Object.keys(answers).length;
+ const scoreCount = questions.reduce((acc, _, qi) => acc + (isCorrectFn(qi) === true ? 1 : 0), 0);
+
+ const goTo = (nextIdx) => {
+  setShowSummary(false);
+  setIdx(nextIdx);
+  setDraftMulti(new Set());
+  setShowHint(false);
+ };
+ const resetQuiz = () => {
+  setAnswers({});
+  setDraftMulti(new Set());
+  setShowHint(false);
+  setShowSummary(false);
+  setIdx(0);
+ };
+ const pickOption = (oi) => {
+  if (isAnswered) return;
+  if (q.multi) {
+   setDraftMulti((prev) => {
+    const next = new Set(prev);
+    if (next.has(oi)) next.delete(oi); else next.add(oi);
+    return next;
+   });
+  } else {
+   setAnswers((prev) => ({ ...prev, [idx]: [oi] }));
+  }
+ };
+ const submitMulti = () => {
+  if (isAnswered || !draftMulti.size) return;
+  const sorted = [...draftMulti].sort((a, b) => a - b);
+  setAnswers((prev) => ({ ...prev, [idx]: sorted }));
+ };
+
+ return VEIL_JSX.jsxs('div', {
+  className: 'veil-w-card',
+  children: [
+   VEIL_JSX.jsxs('div', {
+    className: 'veil-w-head',
+    children: [
+     VEIL_JSX.jsxs('div', {
+      className: 'veil-w-title-wrap',
+      children: [
+       VEIL_JSX.jsx('span', { className: 'veil-w-title', children: title }),
+       VEIL_JSX.jsx('span', { className: 'veil-w-pill', children: showSummary ? `Score ${scoreCount}/${questions.length}` : `Q ${idx + 1} / ${questions.length}` }),
+       answeredCount > 0 && !showSummary ? VEIL_JSX.jsx('span', { className: 'veil-w-pill', children: `${scoreCount} correct` }) : null,
+      ],
+     }),
+     VEIL_JSX.jsxs('div', {
+      className: 'veil-w-actions',
+      children: [
+       answeredCount > 0 ? VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: resetQuiz, children: 'Reset' }) : null,
+       VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', 'data-active': String(showRaw), onClick: () => setShowRaw((r) => !r), children: showRaw ? 'Quiz' : 'JSON' }),
+       VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: () => veilCopyText(rawCode, setCopied), children: copied ? 'Copied' : 'Copy' }),
+      ],
+     }),
+    ],
+   }),
+   !showRaw ? VEIL_JSX.jsx('div', {
+    className: 'veil-w-prog-track',
+    children: VEIL_JSX.jsx('div', { className: 'veil-w-prog-fill', style: { width: Math.round((answeredCount / questions.length) * 100) + '%' } }),
+   }) : null,
+   showRaw ? VEIL_JSX.jsx('pre', { className: 'veil-w-code', children: rawCode }) : (
+    showSummary ? VEIL_JSX.jsxs('div', {
+     className: 'veil-w-body',
+     children: [
+      VEIL_JSX.jsx('div', { style: { fontSize: '20px', fontWeight: 700, marginBottom: '6px' }, children: `${scoreCount} / ${questions.length} (${Math.round((scoreCount / questions.length) * 100)}%)` }),
+      VEIL_JSX.jsx('div', { style: { fontSize: '13px', color: 'var(--muted-foreground,#a1a1aa)', marginBottom: '14px' }, children: scoreCount === questions.length ? 'Perfect score!' : 'Click any question number below to review its explanation.' }),
+      VEIL_JSX.jsx('div', {
+       className: 'veil-w-dots',
+       style: { marginBottom: '16px' },
+       children: questions.map((_, qi) => {
+        const res = isCorrectFn(qi);
+        return VEIL_JSX.jsx('button', {
+         type: 'button', className: 'veil-w-dot',
+         'data-res': res === true ? 'ok' : (res === false ? 'bad' : ''),
+         onClick: () => goTo(qi),
+         children: String(qi + 1),
+        }, qi);
+       }),
+      }),
+      VEIL_JSX.jsxs('div', {
+       style: { display: 'flex', gap: '8px', flexWrap: 'wrap' },
+       children: [
+        VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn veil-w-primary', onClick: resetQuiz, children: 'Retry quiz' }),
+        scoreCount < questions.length ? VEIL_JSX.jsx('button', {
+         type: 'button', className: 'veil-w-btn',
+         onClick: () => {
+          const firstWrong = questions.findIndex((_, qi) => isCorrectFn(qi) === false);
+          if (firstWrong >= 0) goTo(firstWrong);
+         },
+         children: 'Review mistakes',
+        }) : null,
+       ],
+      }),
+     ],
+    }) : VEIL_JSX.jsxs('div', {
+     className: 'veil-w-body',
+     children: [
+      VEIL_JSX.jsx('div', { className: 'veil-w-qtext', children: veilRichText(q.question) }),
+      q.multi && !isAnswered ? VEIL_JSX.jsx('div', { style: { fontSize: '11.5px', color: 'var(--muted-foreground,#a1a1aa)', marginBottom: '8px' }, children: 'Select all that apply, then click Check answer.' }) : null,
+      VEIL_JSX.jsx('div', {
+       className: 'veil-w-opts',
+       children: q.options.map((opt, oi) => {
+        const keyLetter = String.fromCharCode(65 + oi);
+        let state = '';
+        if (isAnswered) {
+         if (q.correct.includes(oi)) state = 'correct';
+         else if (chosen.includes(oi)) state = 'wrong';
+        } else if (draftMulti.has(oi)) {
+         state = 'selected';
+        }
+        return VEIL_JSX.jsxs('button', {
+         type: 'button',
+         className: 'veil-w-opt',
+         disabled: isAnswered,
+         'data-state': state,
+         onClick: () => pickOption(oi),
+         children: [
+          VEIL_JSX.jsx('span', { className: 'veil-w-opt-key', children: state === 'correct' ? '✓' : (state === 'wrong' ? '✕' : keyLetter) }),
+          VEIL_JSX.jsx('span', { className: 'veil-w-opt-text', children: veilRichText(opt) }),
+         ],
+        }, oi);
+       }),
+      }),
+      q.multi && !isAnswered ? VEIL_JSX.jsx('div', {
+       style: { marginTop: '10px' },
+       children: VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn veil-w-primary', disabled: draftMulti.size === 0, onClick: submitMulti, children: 'Check answer' }),
+      }) : null,
+      q.hint && !isAnswered ? VEIL_JSX.jsxs('div', {
+       style: { marginTop: '10px' },
+       children: [
+        VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: () => setShowHint((h) => !h), children: showHint ? 'Hide hint' : 'Show hint' }),
+        showHint ? VEIL_JSX.jsx('div', { className: 'veil-w-expl', children: veilRichText(q.hint) }) : null,
+       ],
+      }) : null,
+      isAnswered ? VEIL_JSX.jsxs('div', {
+       className: 'veil-w-expl',
+       'data-tone': curResult ? 'ok' : 'bad',
+       children: [
+        VEIL_JSX.jsx('div', { style: { fontWeight: 600, marginBottom: q.explanation ? '4px' : 0, color: curResult ? '#4ade80' : '#f87171' }, children: curResult ? 'Correct!' : ('Not quite — correct answer: ' + q.correct.map((c) => String.fromCharCode(65 + c)).join(', ')) }),
+        q.explanation ? veilRichText(q.explanation) : null,
+       ],
+      }) : null,
+      VEIL_JSX.jsxs('div', {
+       className: 'veil-w-foot',
+       children: [
+        VEIL_JSX.jsx('div', {
+         className: 'veil-w-dots',
+         children: questions.map((_, qi) => {
+          const res = isCorrectFn(qi);
+          return VEIL_JSX.jsx('button', {
+           type: 'button', className: 'veil-w-dot',
+           'data-cur': String(qi === idx),
+           'data-res': res === true ? 'ok' : (res === false ? 'bad' : ''),
+           onClick: () => goTo(qi),
+           children: String(qi + 1),
+          }, qi);
+         }),
+        }),
+        VEIL_JSX.jsxs('div', {
+         style: { display: 'flex', gap: '6px' },
+         children: [
+          VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', disabled: idx === 0, onClick: () => goTo(idx - 1), children: 'Prev' }),
+          idx < questions.length - 1
+           ? VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn veil-w-primary', onClick: () => goTo(idx + 1), children: 'Next' })
+           : VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn veil-w-primary', disabled: answeredCount === 0, onClick: () => setShowSummary(true), children: 'See results' }),
+         ],
+        }),
+       ],
+      }),
+     ],
+    })
+   ),
+  ],
+ });
+}
+
+function veilNormalizeCardsData(parsed) {
+ const rawList = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.cards) ? parsed.cards : (Array.isArray(parsed?.items) ? parsed.items : null));
+ if (!rawList || !rawList.length) return null;
+ const title = (typeof parsed?.title === 'string' && parsed.title.trim()) ? parsed.title.trim() : 'Flashcards';
+ const cards = [];
+ for (const item of rawList) {
+  if (!item || typeof item !== 'object') continue;
+  const front = String(item.front ?? item.question ?? item.term ?? item.q ?? '').trim();
+  const back = String(item.back ?? item.answer ?? item.definition ?? item.a ?? '').trim();
+  if (!front || !back) continue;
+  cards.push({ front, back, hint: String(item.hint ?? '').trim(), tag: String(item.tag ?? '').trim() });
+ }
+ return cards.length ? { title, cards } : null;
+}
+
+function VeilFlashcardsWidget({ data, rawCode }) {
+ const { title, cards } = data;
+ const [order, setOrder] = VEIL_REACT.useState(() => cards.map((_, i) => i));
+ const [pos, setPos] = VEIL_REACT.useState(0);
+ const [flipped, setFlipped] = VEIL_REACT.useState(false);
+ const [showHint, setShowHint] = VEIL_REACT.useState(false);
+ const [mastered, setMastered] = VEIL_REACT.useState(() => new Set());
+ const [showRaw, setShowRaw] = VEIL_REACT.useState(false);
+ const [copied, setCopied] = VEIL_REACT.useState(false);
+
+ const cardId = order[pos] ?? 0;
+ const card = cards[cardId];
+ const isMastered = mastered.has(cardId);
+ const go = (nextPos) => { setPos(nextPos); setFlipped(false); setShowHint(false); };
+ const shuffle = () => {
+  const arr = [...order];
+  for (let i = arr.length - 1; i > 0; i--) {
+   const j = Math.floor(Math.random() * (i + 1));
+   [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  setOrder(arr);
+  go(0);
+ };
+ const resetDeck = () => { setOrder(cards.map((_, i) => i)); setMastered(new Set()); go(0); };
+ const markCard = (ok) => {
+  setMastered((prev) => {
+   const next = new Set(prev);
+   if (ok) next.add(cardId); else next.delete(cardId);
+   return next;
+  });
+  if (pos < order.length - 1) go(pos + 1); else setFlipped(false);
+ };
+
+ return VEIL_JSX.jsxs('div', {
+  className: 'veil-w-card',
+  children: [
+   VEIL_JSX.jsxs('div', {
+    className: 'veil-w-head',
+    children: [
+     VEIL_JSX.jsxs('div', {
+      className: 'veil-w-title-wrap',
+      children: [
+       VEIL_JSX.jsx('span', { className: 'veil-w-title', children: title }),
+       VEIL_JSX.jsx('span', { className: 'veil-w-pill', children: `${pos + 1} / ${cards.length}` }),
+       VEIL_JSX.jsx('span', { className: 'veil-w-pill', children: `Mastered ${mastered.size}/${cards.length}` }),
+      ],
+     }),
+     VEIL_JSX.jsxs('div', {
+      className: 'veil-w-actions',
+      children: [
+       VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: shuffle, children: 'Shuffle' }),
+       VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: resetDeck, children: 'Reset' }),
+       VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', 'data-active': String(showRaw), onClick: () => setShowRaw((r) => !r), children: showRaw ? 'Cards' : 'JSON' }),
+       VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: () => veilCopyText(rawCode, setCopied), children: copied ? 'Copied' : 'Copy' }),
+      ],
+     }),
+    ],
+   }),
+   !showRaw ? VEIL_JSX.jsx('div', {
+    className: 'veil-w-prog-track',
+    children: VEIL_JSX.jsx('div', { className: 'veil-w-prog-fill', style: { width: Math.round((mastered.size / cards.length) * 100) + '%' } }),
+   }) : null,
+   showRaw ? VEIL_JSX.jsx('pre', { className: 'veil-w-code', children: rawCode }) : VEIL_JSX.jsxs('div', {
+    className: 'veil-w-body',
+    children: [
+     VEIL_JSX.jsxs('div', {
+      className: 'veil-w-fc-stage',
+      role: 'button',
+      tabIndex: 0,
+      'data-flipped': String(flipped),
+      onClick: () => setFlipped((f) => !f),
+      onKeyDown: (ev) => { if (ev.key === ' ' || ev.key === 'Enter') { ev.preventDefault(); setFlipped((f) => !f); } },
+      children: [
+       VEIL_JSX.jsx('span', { className: 'veil-w-fc-label', children: (flipped ? 'Answer' : 'Front') + (card.tag ? ' · ' + card.tag : '') + (isMastered ? ' · ✓' : '') }),
+       VEIL_JSX.jsx('div', { className: 'veil-w-fc-content', children: veilRichText(flipped ? card.back : card.front) }),
+       VEIL_JSX.jsx('span', { className: 'veil-w-fc-tap', children: flipped ? 'Click to see front' : 'Click to flip' }),
+      ],
+     }),
+     card.hint && !flipped ? VEIL_JSX.jsxs('div', {
+      style: { marginTop: '10px' },
+      children: [
+       VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: () => setShowHint((h) => !h), children: showHint ? 'Hide hint' : 'Show hint' }),
+       showHint ? VEIL_JSX.jsx('div', { className: 'veil-w-expl', children: veilRichText(card.hint) }) : null,
+      ],
+     }) : null,
+     VEIL_JSX.jsxs('div', {
+      className: 'veil-w-foot',
+      children: [
+       VEIL_JSX.jsxs('div', {
+        style: { display: 'flex', gap: '6px' },
+        children: [
+         VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: () => markCard(false), children: 'Review again' }),
+         VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', style: { borderColor: '#22c55e', color: '#4ade80' }, onClick: () => markCard(true), children: 'Got it ✓' }),
+        ],
+       }),
+       VEIL_JSX.jsxs('div', {
+        style: { display: 'flex', gap: '6px' },
+        children: [
+         VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', disabled: pos === 0, onClick: () => go(pos - 1), children: 'Prev' }),
+         VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn', onClick: () => setFlipped((f) => !f), children: 'Flip' }),
+         VEIL_JSX.jsx('button', { type: 'button', className: 'veil-w-btn veil-w-primary', disabled: pos >= cards.length - 1, onClick: () => go(pos + 1), children: 'Next' }),
+        ],
+       }),
+      ],
+     }),
+    ],
+   }),
+  ],
+ });
+}
+
+function veilRenderInteractiveBlock({ language, code, isStreaming, isIncomplete, source, theme }) {
+ if (source === 'thinking') return null;
+ const lang = String(language || '').trim().toLowerCase();
+ if (!lang) return null;
+ if (VEIL_SIM_LANGS.has(lang)) {
+  if (isStreaming || isIncomplete) return VEIL_JSX.jsx(VeilStreamingCard, { label: 'Interactive simulation', code });
+  return VEIL_JSX.jsx(VeilSimulationWidget, { code, theme });
+ }
+ if (VEIL_QUIZ_LANGS.has(lang)) {
+  if (isStreaming || isIncomplete) return VEIL_JSX.jsx(VeilStreamingCard, { label: 'Interactive quiz', code });
+  const data = veilNormalizeQuizData(veilParseLooseJson(code));
+  return data ? VEIL_JSX.jsx(VeilQuizWidget, { data, rawCode: code }) : null;
+ }
+ if (VEIL_CARD_LANGS.has(lang)) {
+  if (isStreaming || isIncomplete) return VEIL_JSX.jsx(VeilStreamingCard, { label: 'Flashcards', code });
+  const data = veilNormalizeCardsData(veilParseLooseJson(code));
+  return data ? VEIL_JSX.jsx(VeilFlashcardsWidget, { data, rawCode: code }) : null;
+ }
+ if (lang === 'svg' && /<svg\b/i.test(code)) {
+  if (isStreaming || isIncomplete) return VEIL_JSX.jsx(VeilStreamingCard, { label: 'Vector diagram', code });
+  return VEIL_JSX.jsx(VeilSvgWidget, { code, theme });
+ }
+ return null;
+}
+
 var qwenBrowserPermState, qwenBrowserPermListeners, QWEN_BROWSER_PERM_OPTS;
 function getQwenBrowserPermState() {
  return qwenBrowserPermState || (qwenBrowserPermState = { mode: 'off', active: false });
@@ -454,6 +1633,87 @@ if (IS_VEIL_TEMP_FRAME && typeof window !== 'undefined' && !window.__qtcFrameBri
    showFrameToast('Saving memories with /remember is disabled in Temporary chat. Use a normal chat to save memories.');
   }
  }, true);
+
+ // Forward trusted external link clicks (http/https/mailto) to the parent Tauri window's OS opener,
+ // since Tauri does not inject window.__TAURI__ into cross-origin iframes and WebView2 is offline-locked.
+ const parseAllowedExternalUrl = (raw) => {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!/^(https?:|mailto:)/i.test(trimmed)) return '';
+  try {
+   const parsed = new URL(trimmed);
+   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'mailto:') return '';
+   if (parsed.origin === location.origin || (VEIL_TEMP_PARENT_ORIGIN && parsed.origin === VEIL_TEMP_PARENT_ORIGIN)) return '';
+   return parsed.href;
+  } catch {
+   return '';
+  }
+ };
+ const findAnchorInEvent = (ev) => {
+  if (typeof ev.composedPath === 'function') {
+   for (const node of ev.composedPath()) {
+    if (node && node.nodeType === 1 && String(node.tagName || '').toUpperCase() === 'A' && node.hasAttribute('href')) {
+     return node;
+    }
+   }
+  }
+  return ev.target?.closest?.('a[href]') || null;
+ };
+ const forwardExternalLinkEvent = (ev, isAux) => {
+  if (!ev.isTrusted) return;
+  if (isAux ? ev.button !== 1 : (ev.button !== 0 || ev.altKey)) return;
+  const a = findAnchorInEvent(ev);
+  if (!a || a.hasAttribute('download')) return;
+  // Let unmodified left-clicks on in-app PR console openers stay in-app
+  if (
+   !isAux && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey &&
+   (a.hasAttribute('data-web-shell-pr-link-open-console')
+    || a.hasAttribute('data-web-shell-session-pr-open-console')
+    || a.hasAttribute('data-web-shell-watch-open-console'))
+  ) return;
+  const safeUrl = parseAllowedExternalUrl(a.getAttribute('href') || '');
+  if (!safeUrl) return;
+  ev.preventDefault();
+  ev.stopImmediatePropagation();
+  postParent({ type: 'qtcOpenExternal', url: safeUrl });
+ };
+ // Capture phase on window runs BEFORE React's Yp() and Tauri's opener bubble listener,
+ // both of which call preventDefault() and try broken child-iframe Tauri IPC.
+ window.addEventListener('click', (ev) => forwardExternalLinkEvent(ev, false), true);
+ window.addEventListener('auxclick', (ev) => forwardExternalLinkEvent(ev, true), true);
+ try {
+  const core = window.__TAURI__?.core;
+  if (core && typeof core.invoke === 'function' && !core.__qtcOpenerWrapped) {
+   const origInvoke = core.invoke.bind(core);
+   core.__qtcOpenerWrapped = true;
+   core.invoke = function(cmd, args, options) {
+    if (cmd === 'plugin:opener|open_url') {
+     const raw = typeof args?.url === 'string' ? args.url : (args?.url && typeof args.url.href === 'string' ? args.url.href : '');
+     const safeUrl = parseAllowedExternalUrl(raw);
+     const userActive = !navigator.userActivation || navigator.userActivation.isActive;
+     if (safeUrl && userActive) {
+      postParent({ type: 'qtcOpenExternal', url: safeUrl });
+      return Promise.resolve();
+     }
+    }
+    return origInvoke(cmd, args, options);
+   };
+  }
+ } catch {}
+ if (typeof window.open === 'function' && !window.__qtcWindowOpenWrapped) {
+  window.__qtcWindowOpenWrapped = true;
+  const origWindowOpen = window.open.bind(window);
+  window.open = function(url, target, features) {
+   const raw = typeof url === 'string' ? url : (url && typeof url.href === 'string' ? url.href : '');
+   const safeUrl = parseAllowedExternalUrl(raw);
+   const userActive = !navigator.userActivation || navigator.userActivation.isActive;
+   if (safeUrl && userActive) {
+    postParent({ type: 'qtcOpenExternal', url: safeUrl });
+    return null;
+   }
+   return origWindowOpen(url, target, features);
+  };
+ }
 
  // Notify parent the exact millisecond Normal Chat composer mounts & track active chat sessionId
  let lastReady = false, lastChatId = '';
@@ -985,7 +2245,7 @@ function showLocalTemporaryChat() {
  };
 
  const onFrameMessage = (ev) => {
-  if (!state.frameOrigin || ev.origin !== state.frameOrigin) return;
+  if (!state.frameOrigin || ev.origin !== state.frameOrigin || ev.source !== iframe.contentWindow) return;
   const msg = ev.data;
   if (!msg || typeof msg !== 'object') return;
   if (msg.type === 'qtcFrameState') {
@@ -1001,6 +2261,30 @@ function showLocalTemporaryChat() {
   } else if (msg.type === 'qtcVeilFlagsChanged') {
    if (VEIL_BROWSER_ENABLED) void qwenBrowserPermCall('status');
    if (VEIL_STRICT_ENABLED) void qwenStrictToolsCall('status');
+  } else if (msg.type === 'qtcOpenExternal' && typeof msg.url === 'string') {
+   const rawUrl = msg.url.trim();
+   if (!/^(https?:|mailto:)/i.test(rawUrl)) return;
+   let safeUrl = '';
+   try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'mailto:') return;
+    if (parsed.origin === state.frameOrigin || parsed.origin === location.origin) return;
+    safeUrl = parsed.href;
+   } catch {
+    return;
+   }
+   const invoke = typeof window.__TAURI__?.core?.invoke === 'function'
+    ? window.__TAURI__.core.invoke.bind(window.__TAURI__.core)
+    : (typeof window.__TAURI_INTERNALS__?.invoke === 'function'
+     ? window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__)
+     : null);
+   if (invoke) {
+    invoke('plugin:opener|open_url', { url: safeUrl }).catch((err) => {
+     showToast('Could not open link: ' + (err?.message || String(err || 'unknown error')));
+    });
+   } else {
+    window.open(safeUrl, '_blank', 'noopener,noreferrer');
+   }
   }
  };
  window.addEventListener('message', onFrameMessage);

@@ -694,8 +694,8 @@ def _resolve_session(data: bytes) -> list[ResolvedEdit]:
         end=min(len(data), m0.end() + 800),
     )
     m2 = _unique_match(
-        rb'await toolCall\.confirmationDetails\.onConfirm\("proceed_once"\);return\}'
-        rb'(?=const confirmationPayload=this\.buildAllowConfirmationPayload\(toolCall\.request\.name,payload\["updatedInput"\]\))',
+        rb'(?:await toolCall\.confirmationDetails\.onConfirm\("proceed_once"\);return\}|if\(behavior==="allow"\)\{)'
+        rb'(?=const confirmationPayload=this\.buildAllowConfirmationPayload\(toolCall\.request\.name,(?:toolCall\.request\.args,)?payload\["updatedInput"\]\))',
         data,
         'session:qtc_rules_grant',
         start=m1.end(),
@@ -882,6 +882,17 @@ def _resolve_web_shell_js(
             gfm_v = m_gfm.group('gfm').decode('ascii')
             icons_v = m_icons.group('icons').decode('ascii')
 
+            m_bm = _unique_near(
+                b',tableMode:',
+                rb',(?P<bm>' + IDENT + rb')=' + IDENT + rb'\.memo\(function\(\{content:' + IDENT
+                + rb',source:' + IDENT + rb',isStreaming:' + IDENT + rb',tableMode:',
+                data,
+                'web-shell-js:alias_rich_md',
+                before=80,
+                after=20,
+            )
+            bm_v = m_bm.group('bm').decode('ascii')
+
             edits.append(
                 ResolvedEdit(
                     'veil_client_inject',
@@ -889,7 +900,52 @@ def _resolve_web_shell_js(
                     len(data),
                     0,
                     f'\n\nconst VEIL_REACT={react_v},VEIL_DOM={dom_v},VEIL_ROOT={root_v},'
-                    f'VEIL_JSX={jsx_v},VEIL_MD={md_v},VEIL_GFM={gfm_v},VEIL_MODE_ICONS={icons_v};\n/*VEIL_CLIENT*/\n',
+                    f'VEIL_JSX={jsx_v},VEIL_MD={md_v},VEIL_GFM={gfm_v},VEIL_MODE_ICONS={icons_v},'
+                    f'VEIL_RICH_MD={bm_v};\n/*VEIL_CLIENT*/\n',
+                )
+            )
+            # Normalize LaTeX \[...\] / \(...\) / single-line $$...$$ before remark-math parses Markdown
+            m_math = _unique_near(
+                b'?.transformMarkdown?',
+                rb'(?P<expr>(?P<f>' + IDENT + rb')&&(?P<n>' + IDENT + rb')&&(?P<p>' + IDENT
+                + rb')\?\.transformMarkdown\?(?P=p)\.transformMarkdown\((?P=f),\{source:(?P=n),isStreaming:(?P<s>'
+                + IDENT + rb')===!0\}\):(?P=f))',
+                data,
+                'web-shell-js:math_normalize',
+                before=40,
+                after=120,
+            )
+            expr_src = m_math.group('expr').decode('ascii')
+            edits.append(
+                ResolvedEdit(
+                    'math_normalize',
+                    'core',
+                    m_math.start('expr'),
+                    m_math.end('expr') - m_math.start('expr'),
+                    f'veilNormalizeMath({expr_src})',
+                )
+            )
+            # Inline interactive widgets (simulation, quiz, flashcards, svg) via Qwen's built-in ErrorBoundary code-block hook
+            m_cb = _unique_near(
+                b'?.renderCodeBlock?.(',
+                rb'(?P<call>(?P<a>' + IDENT + rb')\?\.renderCodeBlock\?\.\((?P<arg>\{language:' + IDENT
+                + rb',resolvedLanguage:' + IDENT + rb',className:' + IDENT + rb',code:' + IDENT
+                + rb',isStreaming:!!' + IDENT + rb',isIncomplete:!!' + IDENT
+                + rb',source:' + IDENT + rb',theme:' + IDENT + rb'\})\))',
+                data,
+                'web-shell-js:interactive_widgets',
+                before=30,
+                after=180,
+            )
+            cb_call = m_cb.group('call').decode('ascii')
+            cb_arg = m_cb.group('arg').decode('ascii')
+            edits.append(
+                ResolvedEdit(
+                    'interactive_widgets',
+                    'core',
+                    m_cb.start('call'),
+                    m_cb.end('call') - m_cb.start('call'),
+                    f'({cb_call}??veilRenderInteractiveBlock({cb_arg}))',
                 )
             )
         except _AnchorError as exc:
@@ -900,7 +956,7 @@ def _resolve_web_shell_js(
             m_tb = _unique_near(
                 b'.dropdownWrapperCompact',
                 rb'(?P<cond>' + IDENT + rb')&&(?P<jsx>' + IDENT + rb')\.jsx\("div",\{className:`\$\{(?P<cls>'
-                + IDENT + rb')\.dropdownWrapper\} \$\{(?P=cls)\.dropdownWrapperCompact\}`',
+                + IDENT + rb')\.dropdownWrapper\} \$\{(?:' + IDENT + rb'\?"":)?(?P=cls)\.dropdownWrapperCompact\}`',
                 data,
                 'web-shell-js:toolbar_btn',
                 before=120,

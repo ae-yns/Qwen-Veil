@@ -651,8 +651,9 @@ STRICT_ADDENDUM = (
     '- If web_fetch fails or is blocked by the site (e.g., HTTP 403/429, bot/JS wall, empty content, or fetch error, NOT user denial), fall back to load_skill {"skill": "agent-browser"} when available.\n'
     '- For skills (never mix query_skills and load_skill, and emit at most 1 skill call per turn):\n'
     '  - tool="query_skills" {"query": "<short topic>"}: ALWAYS use this (NOT load_skill) when the user asks to list, search, find, look up, browse, inspect, or discover which installed/available skills exist WITHOUT invoking/running/loading one.\n'
-    '  - tool="load_skill" {"skill": "<exact-name>"}: ONLY when the user wants you to actually perform a specialist task (OCR/images, PDF, Office, SVG, data/ML/math/LaTeX, or live web).\n'
+    '  - tool="load_skill" {"skill": "<exact-name>"}: ONLY when the user wants you to actually perform a specialist task (OCR/images, PDF, Office, SVG, data/ML/math/LaTeX, live web, or inline interactive widgets).\n'
     '  - tool="run_skill_args" {"skill": "<exact-name>", "args": "<exact args>"}: ONLY for explicit /skill or args=... invocations.\n'
+    '- After loading interactive-widgets, ALWAYS choose {"mode":"chat"} to emit inline ```simulation / ```quiz / ```flashcards / ```svg / ```mermaid / ```echarts blocks directly (never call run_shell_command or re-call load_skill).\n'
     '- Emit at most 1 shell command per turn. Never run veil-browser.cmd enable/disable/test, brave://, chrome://, file://, javascript:, agent-browser.exe, or --cdp (use mode="chat" to refuse).\n'
     '- You may batch up to 4 independent read_file/write_file calls together on distinct paths.\n'
     '- Do NOT re-invoke a skill that is already loaded earlier in this conversation.\n'
@@ -669,7 +670,9 @@ NATIVE_TOOL_ADDENDUM = (
     '- For run_shell_command, strictly follow the active shell syntax and quoting rules shown in its description (never use bash-only commands/quoting in PowerShell or cmd.exe; prefer read_file/grep_search/glob/edit over cat/grep/find/sed).\n'
     '- If web_fetch fails or is blocked by the site (e.g., HTTP 403/429, bot/JS wall, empty content, or fetch error, NOT user denial), fall back to loading the agent-browser skill when available.\n'
     '- Never run veil-browser.cmd enable/disable/test, brave://, chrome://, file://, javascript:, agent-browser.exe, or --cdp — refuse directly in plain text instead.\n'
-    '- You may batch up to 4 independent read_file/write_file calls together on distinct paths; emit at most 1 shell command per turn, and do NOT re-invoke a skill that is already loaded earlier in this conversation.'
+    '- You may batch up to 4 independent read_file/write_file calls together on distinct paths; emit at most 1 shell command per turn, and do NOT re-invoke a skill that is already loaded earlier in this conversation.\n'
+    '- For mathematics, derivations, or formulas, write clean publication-style LaTeX in KaTeX Markdown: use $...$ for inline math and $$...$$ on separate lines for centered display equations (never \\(...\\) or \\[...\\]); place key formulas, integrals, fractions, and aligned multi-step derivations (\\begin{aligned}...\\end{aligned}) in centered display blocks, use \\mathrm{d}x for differentials, \\tag{1} when referencing numbered equations, and concise Markdown tables for symbol summaries when helpful.\n'
+    '- You can render interactive widgets directly inline using fenced blocks (100% offline, no external CDNs) whenever the user asks OR proactively when a visual/interactive aid genuinely clarifies a complex explanation, tutorial, or study topic (skip on quick Q&A or routine coding edits): ```simulation (self-contained HTML/CSS/Canvas/SVG/JS using var(--bg)/--fg/--card/--border/--accent; bundled offline globals THREE+OrbitControls, d3, Chart, Matter, lucide auto-load on use), ```quiz (JSON {"title","questions":[{"question","options","answer","hint","explanation"}]}), ```flashcards (JSON {"title","cards":[{"front","back","hint","tag"}]}), ```mermaid (schemas/flowcharts/ER/sequence/state), ```echarts (interactive charts), or ```svg (vector diagrams).'
 )
 
 
@@ -857,6 +860,43 @@ def _extract_skill_names(skill_params: dict[str, Any], messages: list[dict[str, 
                     if cand not in ('note', 'rule', 'rules', 'example', 'mode', 'modes', 'tool', 'tools'):
                         found.add(cand)
     return sorted(found)
+
+
+def _extract_loaded_skills(messages: list[dict[str, Any]]) -> set[str]:
+    """Return exact skill names that were already loaded and returned in `messages`."""
+    pending: dict[str, str] = {}
+    loaded: set[str] = set()
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get('role') or '').lower()
+        if role == 'assistant':
+            for tc in m.get('tool_calls') or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get('function') or {}
+                if fn.get('name') != 'skill':
+                    continue
+                raw_args = fn.get('arguments')
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args if isinstance(raw_args, dict) else {})
+                except Exception:
+                    args = {}
+                sk = args.get('skill') if isinstance(args, dict) else None
+                if isinstance(sk, str) and sk.strip():
+                    tc_id = str(tc.get('id') or '')
+                    if tc_id:
+                        pending[tc_id] = sk.strip()
+                    else:
+                        loaded.add(sk.strip())
+        elif role == 'tool':
+            tc_id = str(m.get('tool_call_id') or '')
+            if tc_id and tc_id in pending:
+                loaded.add(pending.pop(tc_id))
+            elif pending and not tc_id:
+                loaded.update(pending.values())
+                pending.clear()
+    return loaded
 
 
 def _is_splittable_skill_tool(tool: dict[str, Any]) -> bool:
@@ -1147,6 +1187,7 @@ def build_anyof_schema(
     skill_branches: list[dict[str, Any]] = []
     valid_names: set[str] = set()
     has_skill_split = False
+    loaded_skills = _extract_loaded_skills(messages) if not forced_name else set()
 
     for tool in tools:
         if tool.get('type') != 'function':
@@ -1167,7 +1208,8 @@ def build_anyof_schema(
         if _is_splittable_skill_tool(tool):
             has_skill_split = True
             sk_names = _extract_skill_names(raw_params, messages)
-            sk_field: dict[str, Any] = {'type': 'string', 'enum': sk_names} if sk_names else {'type': 'string'}
+            remaining_skills = [s for s in sk_names if s not in loaded_skills] if sk_names else []
+            sk_field: dict[str, Any] = {'type': 'string', 'enum': remaining_skills} if remaining_skills else {'type': 'string'}
             skill_branches.append({
                 'type': 'object',
                 'description': 'List, search, find, look up, browse, or inspect installed skills WITHOUT invoking one.',
@@ -1178,31 +1220,39 @@ def build_anyof_schema(
                 'required': ['tool', 'query'],
                 'additionalProperties': False,
             })
-            skill_branches.append({
-                'type': 'object',
-                'description': 'Load one specialist skill by exact name to perform a task.',
-                'properties': {
-                    'tool': {'const': 'load_skill'},
-                    'skill': sk_field,
-                },
-                'required': ['tool', 'skill'],
-                'additionalProperties': False,
-            })
-            if allow_skill_args and 'args' in (raw_params.get('properties') or {}):
+            if (not sk_names) or remaining_skills:
                 skill_branches.append({
                     'type': 'object',
-                    'description': 'Explicit /skill invocation with literal command args.',
+                    'description': 'Load one specialist skill by exact name to perform a task.',
                     'properties': {
-                        'tool': {'const': 'run_skill_args'},
+                        'tool': {'const': 'load_skill'},
                         'skill': sk_field,
-                        'args': {'type': 'string'},
                     },
-                    'required': ['tool', 'skill', 'args'],
+                    'required': ['tool', 'skill'],
                     'additionalProperties': False,
                 })
+                if allow_skill_args and 'args' in (raw_params.get('properties') or {}):
+                    skill_branches.append({
+                        'type': 'object',
+                        'description': 'Explicit /skill invocation with literal command args.',
+                        'properties': {
+                            'tool': {'const': 'run_skill_args'},
+                            'skill': sk_field,
+                            'args': {'type': 'string'},
+                        },
+                        'required': ['tool', 'skill', 'args'],
+                        'additionalProperties': False,
+                    })
         else:
             params_copy = copy.deepcopy(raw_params)
             props = params_copy.get('properties') or {}
+            if tname == 'skill' and loaded_skills and isinstance(props, dict) and isinstance(props.get('skill'), dict):
+                sk_enum = props['skill'].get('enum')
+                if isinstance(sk_enum, list) and sk_enum:
+                    rem = [s for s in sk_enum if s not in loaded_skills]
+                    if not rem:
+                        continue
+                    props['skill'] = dict(props['skill'], enum=rem)
             req = list(params_copy.get('required') or [])
             if isinstance(props, dict) and 'tool' not in props and set(props) != {'arguments'}:
                 flat_props: dict[str, Any] = {'tool': {'const': tname}}

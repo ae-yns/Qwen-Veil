@@ -1244,7 +1244,7 @@ def _verify_staged(
     eng_cfg = json.loads((stage / 'engine.json').read_text('utf8'))
     if eng_cfg.get('upstream') != expected_upstream or not eng_cfg.get('engine') or not isinstance(eng_cfg.get('autoSyncModels'), bool):
         raise ValueError('Invalid engine.json in staging')
-    expected_skills = (set(LOCAL) & features) | ({'agent-browser'} if browser else set())
+    expected_skills = (set(LOCAL) & features) | ({'agent-browser'} if browser else set()) | ({'interactive-widgets'} if (temp or browser or strict) else set())
     actual_skills = {f.parent.name for f in q.glob('skills/*/SKILL.md')}
     if actual_skills != expected_skills:
         raise ValueError(f'Skill mismatch in staging: {actual_skills} != {expected_skills}')
@@ -1362,7 +1362,7 @@ def _read_existing_ui_cfg(dst: Path) -> dict | None:
     return None
 
 
-_MANAGED_SKILLS = set(LOCAL) | {'agent-browser'}
+_MANAGED_SKILLS = set(LOCAL) | {'agent-browser', 'interactive-widgets'}
 _QWEN_EPHEMERAL_ITEMS = {
     'cache',
     'debug',
@@ -1741,6 +1741,14 @@ def build(
             )
         for skill in features.intersection(LOCAL):
             copy(SRC / 'skills' / skill / 'SKILL.md', q / 'skills' / skill / 'SKILL.md')
+        if temp or browser or strict:
+            copy(SRC / 'skills/interactive-widgets/SKILL.md', q / 'skills/interactive-widgets/SKILL.md')
+            libs_src = SRC / 'chat/veil-libs'
+            if libs_src.is_dir():
+                libs_dst = app / 'lib/web-shell/assets/veil-libs'
+                libs_dst.mkdir(parents=True, exist_ok=True)
+                for lib_file in sorted(libs_src.glob('*.js')):
+                    copy(lib_file, libs_dst / lib_file.name)
         hook = dict(type='command', command=str(final_py), args=['-x', str(final_review), 'hook'], timeout=35)
         config(
             q / 'settings.json',
