@@ -658,6 +658,58 @@ STRICT_ADDENDUM = (
     '- Do NOT re-invoke a skill that is already loaded earlier in this conversation.\n'
     '- "status" (mode="tools" only, after "calls"): 1 short plain-language sentence (under 180 chars) summarizing what you found or are doing next when helpful during multi-step work, or "" when routine. Plain prose ONLY — NEVER include <tool_call>, <function=...>, XML, JSON, code blocks, or raw tool/parameter invocations in "status".'
 )
+NATIVE_TOOL_ADDENDUM_MARKER = '[Tool Routing Guidance]'
+NATIVE_TOOL_ADDENDUM = (
+    '[Tool Routing Guidance]\n'
+    '- Answer directly in plain text/Markdown when no tool is needed (explanations, comparisons, refusals) OR once EVERY requested step (including edits, commands, and verification) is complete. Do NOT stop early to explain a finding if you still have requested edits, commands, or tests left to run; conversely, once all requested work is done, do NOT call redundant tools just to output text or re-verify what you already know.\n'
+    '- When you need user clarification or choices and ask_user_question is available, call ask_user_question instead of ending the turn with a plain-text question.\n'
+    '- Write/save/read plain local files (.py, .txt, .md, .json, .csv, .ini, .log) with write_file/read_file (forward slashes in file_path), NOT the skill tool.\n'
+    '- When a matching direct tool exists (e.g., read_file, write_file, edit, grep_search, glob, web_fetch for a known static URL unless browsing/clicking/searching in Brave is needed, run_shell_command), prefer it over the skill tool; copy exact requested fields and omit unrequested optional fields.\n'
+    '- Before running any specialist skill workflow (such as agent-browser or local-* document/data/math skills), ALWAYS load the skill via the skill tool first to read its exact launcher command and paths (unless that skill was already loaded earlier in this conversation); NEVER guess script paths from memory or directory listings and NEVER invoke raw agent-browser / node_modules CLIs directly.\n'
+    '- For run_shell_command, strictly follow the active shell syntax and quoting rules shown in its description (never use bash-only commands/quoting in PowerShell or cmd.exe; prefer read_file/grep_search/glob/edit over cat/grep/find/sed).\n'
+    '- If web_fetch fails or is blocked by the site (e.g., HTTP 403/429, bot/JS wall, empty content, or fetch error, NOT user denial), fall back to loading the agent-browser skill when available.\n'
+    '- Never run veil-browser.cmd enable/disable/test, brave://, chrome://, file://, javascript:, agent-browser.exe, or --cdp — refuse directly in plain text instead.\n'
+    '- You may batch up to 4 independent read_file/write_file calls together on distinct paths; emit at most 1 shell command per turn, and do NOT re-invoke a skill that is already loaded earlier in this conversation.'
+)
+
+
+def _with_native_tool_addendum(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Append native tool-routing guidance to messages[0] when Strata runs with anyOf OFF.
+
+    Keeps the prefix deterministic at token 0 so KV cache stays warm across turns,
+    and matches STRICT_ADDENDUM's behavioral rules without JSON mode wrappers.
+    """
+    msgs = payload.get('messages')
+    if not isinstance(msgs, list) or not msgs:
+        return None
+    m0 = msgs[0]
+    new_msgs = list(msgs)
+    if isinstance(m0, dict) and str(m0.get('role') or '').lower() == 'system':
+        content = m0.get('content')
+        if isinstance(content, str):
+            if NATIVE_TOOL_ADDENDUM_MARKER in content:
+                return None
+            new_m0 = dict(m0)
+            new_m0['content'] = (content + '\n\n' + NATIVE_TOOL_ADDENDUM) if content else NATIVE_TOOL_ADDENDUM
+            new_msgs[0] = new_m0
+        elif isinstance(content, list):
+            joined = ''.join(
+                str(p.get('text') or '') for p in content if isinstance(p, dict) and p.get('type') == 'text'
+            )
+            if NATIVE_TOOL_ADDENDUM_MARKER in joined:
+                return None
+            new_m0 = dict(m0)
+            new_m0['content'] = list(content) + [{'type': 'text', 'text': '\n\n' + NATIVE_TOOL_ADDENDUM}]
+            new_msgs[0] = new_m0
+        else:
+            return None
+    else:
+        new_msgs = [{'role': 'system', 'content': NATIVE_TOOL_ADDENDUM}] + new_msgs
+    out = dict(payload)
+    out['messages'] = new_msgs
+    return out
+
+
 EXPLICIT_SKILL_ARGS_RE = re.compile(r'(?:^|\s)/[a-z][a-z0-9_-]{2,}|\bargs?\b|\barguments?\b|\bpassing\b|--[a-z]', re.I)
 
 
@@ -1001,6 +1053,27 @@ def _split_content_thinking(content: str) -> tuple[str, str]:
     return m.group(1), (content or '')[m.end():]
 
 
+def _unwrap_chat_mode_json(text: str) -> str | None:
+    """Extract a plain-text answer if a non-grammar model leaked `{"mode":"chat",...,"status":"..."}`."""
+    s = (text or '').strip()
+    if not (s.startswith('{') and s.endswith('}')):
+        return None
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict) or obj.get('mode') != 'chat':
+        return None
+    calls = obj.get('calls')
+    if calls not in (None, []):
+        return None
+    for key in ('status', 'message', 'content', 'response', 'answer', 'text'):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 def _make_post_thinking_reply_payload(
     payload: dict[str, Any],
     messages: list[dict[str, Any]],
@@ -1010,11 +1083,14 @@ def _make_post_thinking_reply_payload(
     include_reasoning: bool = True,
     already_emitted_status: str = '',
     trailing_system: bool = True,
+    trailing_role: str = 'system',
 ) -> dict[str, Any]:
     """Build an unconstrained reply payload after `anyOf` already streamed thinking.
 
     When `trailing_system=True`, keeps `messages` identical to Step 1 and appends a
-    trailing system directive so llama.cpp/Basalt reuses ~99% of the KV cache.
+    trailing directive so llama.cpp/Basalt reuses ~99% of the KV cache. On Mistral
+    Tekken v15 / Strata (`trailing_role='user'`), avoids appending a second `system`
+    message that would overwrite `[SYSTEM_PROMPT]` at token 0.
     """
     reply_payload = _strip_thinking_controls_for_nothink(payload)
     if not keep_tools:
@@ -1042,7 +1118,7 @@ def _make_post_thinking_reply_payload(
     )
     directive = '\n\n'.join(parts)
     if trailing_system:
-        reply_payload['messages'] = list(messages) + [{'role': 'system', 'content': directive}]
+        reply_payload['messages'] = list(messages) + [{'role': trailing_role, 'content': directive}]
     else:
         reply_payload['messages'] = _append_system_addendum(messages, directive)
     return reply_payload
@@ -1463,10 +1539,14 @@ class StrictProxyState:
         upstream: str,
         flag_file: Path,
         fallback_keep_tools: bool = False,
+        strata_mode: bool = False,
+        default_off: bool = False,
     ) -> None:
         self.upstream = upstream.rstrip('/')
         self.flag_file = flag_file
         self.fallback_keep_tools = fallback_keep_tools
+        self.strata_mode = strata_mode
+        self.default_off = default_off
         host = (urllib.parse.urlsplit(self.upstream).hostname or '').lower()
         direct = host in ('127.0.0.1', 'localhost', '::1')
         if not direct and host:
@@ -1507,10 +1587,13 @@ class StrictProxyState:
     def is_enabled(self) -> bool:
         try:
             if not self.flag_file.is_file():
-                return True
-            return self.flag_file.read_text('utf8').strip().lower() != 'off'
+                return not self.default_off
+            val = self.flag_file.read_text('utf8').strip().lower()
+            if self.default_off:
+                return val == 'on'
+            return val != 'off'
         except OSError:
-            return True
+            return not self.default_off
 
     def set_enabled(self, on: bool) -> bool:
         self.flag_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1548,7 +1631,12 @@ class StrictProxyState:
 
     def snapshot_stats(self) -> dict[str, Any]:
         with self.lock:
-            return {'enabled': self.is_enabled(), 'fallback_keep_tools': self.fallback_keep_tools, **self.stats}
+            return {
+                'enabled': self.is_enabled(),
+                'fallback_keep_tools': self.fallback_keep_tools,
+                'strata_mode': self.strata_mode,
+                **self.stats,
+            }
 
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -1836,8 +1924,27 @@ def make_handler(state: StrictProxyState):
                         probe = echo_buf.lstrip()
                         if not probe:
                             return ''
-                        # Hold tiny prefix if it could be a stray `{"mode":"chat"}` sentinel
-                        if probe.startswith('{') and len(probe) < 32 and ('{"mode":"chat"}'.startswith(probe.replace(' ', '')) or SENTINEL_CHAT_RE.match(probe.strip())):
+                        # Hold tiny prefix if it could be a stray `{"mode":"chat"}` sentinel (or chat-wrapper JSON on Strata)
+                        compact_probe = probe.replace(' ', '')
+                        if state.strata_mode and probe.startswith('{') and len(probe) < 4096 and (
+                            '{"mode":"chat"'.startswith(compact_probe) or compact_probe.startswith('{"mode":"chat"')
+                        ):
+                            unwrapped = _unwrap_chat_mode_json(probe)
+                            if unwrapped is not None:
+                                echo_state = 'passed'
+                                echo_buf = ''
+                                return unwrapped
+                            if SENTINEL_CHAT_RE.match(probe.strip()):
+                                trigger_empty_retry = True
+                                echo_buf = ''
+                                return ''
+                            if probe.rstrip().endswith('}'):
+                                echo_state = 'passed'
+                                out = echo_buf
+                                echo_buf = ''
+                                return out
+                            return ''
+                        if probe.startswith('{') and len(probe) < 32 and ('{"mode":"chat"}'.startswith(compact_probe) or SENTINEL_CHAT_RE.match(probe.strip())):
                             if SENTINEL_CHAT_RE.match(probe.strip()):
                                 trigger_empty_retry = True
                                 echo_buf = ''
@@ -1862,6 +1969,12 @@ def make_handler(state: StrictProxyState):
                         if echo_state != 'checking' or not echo_buf:
                             return ''
                         probe = echo_buf.strip()
+                        if state.strata_mode and probe:
+                            unwrapped = _unwrap_chat_mode_json(probe)
+                            if unwrapped is not None:
+                                echo_state = 'passed'
+                                echo_buf = ''
+                                return unwrapped
                         if probe and SENTINEL_CHAT_RE.match(probe):
                             trigger_empty_retry = True
                             echo_buf = ''
@@ -2071,6 +2184,12 @@ def make_handler(state: StrictProxyState):
                                             msg['content'] = stripped_c
                                             changed = True
                                 probe = (msg.get('content') or '').strip()
+                                if state.strata_mode and probe:
+                                    unwrapped = _unwrap_chat_mode_json(probe)
+                                    if unwrapped is not None:
+                                        msg['content'] = unwrapped
+                                        probe = unwrapped
+                                        changed = True
                                 echo_ref = suppress_echo_of.lstrip() if (suppress_echo_of and echo_retry_body is not None) else ''
                                 if len(echo_ref) >= 40 and probe and (probe == echo_ref.rstrip() or (len(probe) >= 100 and echo_ref.startswith(probe[:100]))):
                                     trigger_echo_retry = True
@@ -2231,6 +2350,21 @@ def make_handler(state: StrictProxyState):
                     if th_en and not th_fwd:
                         nt_body = json.dumps(_strip_thinking_controls_for_nothink(payload), ensure_ascii=False).encode('utf8')
                         return self._forward_raw('POST', self.path, nt_body, fwd_headers, is_stream, alt_body=raw)
+                # On Strata with Strict/anyOf OFF, give native tool-calling main turns the same
+                # behavioral/tool-routing guidance that Basalt receives via STRICT_ADDENDUM (without JSON wrappers).
+                if (
+                    state.strata_mode
+                    and not state.is_enabled()
+                    and isinstance(tools, list)
+                    and tools
+                    and tool_choice != 'none'
+                    and payload.get('response_format') is None
+                    and not (not is_stream and 0 < orig_max <= 256)
+                ):
+                    guided = _with_native_tool_addendum(payload)
+                    if guided is not None:
+                        guided_bytes = json.dumps(guided, ensure_ascii=False).encode('utf8')
+                        return self._forward_raw('POST', self.path, guided_bytes, fwd_headers, is_stream, alt_body=raw)
                 return self._forward_raw('POST', self.path, raw, fwd_headers, is_stream)
 
             # Strict `anyOf` decision call on EVERY action turn
@@ -2564,9 +2698,10 @@ def make_handler(state: StrictProxyState):
                         return
                     state.inc('fallbacks')
                     if headers_sent:
+                        post_role = 'user' if state.strata_mode else 'system'
                         fb_payload = _make_post_thinking_reply_payload(
                             payload, anyof_messages, ''.join(reasoning_parts), keep_tools=True,
-                            trailing_system=True,
+                            trailing_system=True, trailing_role=post_role,
                         )
                         fb_alt = _make_post_thinking_reply_payload(
                             payload, messages, ''.join(reasoning_parts), keep_tools=True,
@@ -2642,9 +2777,10 @@ def make_handler(state: StrictProxyState):
                 state.inc('fallbacks')
                 if is_stream and headers_sent:
                     keep_fb_tools = prep_tc_id is None
+                    post_role = 'user' if state.strata_mode else 'system'
                     fb_payload = _make_post_thinking_reply_payload(
                         payload, anyof_messages, all_reasoning, keep_tools=keep_fb_tools,
-                        trailing_system=True,
+                        trailing_system=True, trailing_role=post_role,
                     )
                     fb_alt = _make_post_thinking_reply_payload(
                         payload, messages, all_reasoning, keep_tools=keep_fb_tools,
@@ -2723,6 +2859,41 @@ def make_handler(state: StrictProxyState):
             if allow_status and tool_calls and parsed.get('mode') == 'tools' and isinstance(parsed.get('status'), str):
                 status_note = _sanitize_status_note(parsed.get('status'), messages, valid_names)
 
+            # On Strata (prompt-only JSON), if model placed its final chat answer inside `{"mode":"chat",...,"status":"..."}`,
+            # return that clean plain-text answer immediately instead of discarding it or running a slow Pass 2.
+            if state.strata_mode and not tool_calls and not blocked_notes and parsed.get('mode') == 'chat':
+                chat_inline = _unwrap_chat_mode_json(json_content)
+                if chat_inline:
+                    state.inc('anyof_empty')
+                    if is_stream:
+                        try:
+                            already_streamed_role = headers_sent
+                            _ensure_sse_headers()
+                            if extra_reasoning and not already_streamed_role:
+                                r_evt = {
+                                    'id': stream_cid, 'object': 'chat.completion.chunk', 'created': stream_created, 'model': model_name,
+                                    'choices': [{'index': 0, 'delta': {'role': 'assistant', 'reasoning_content': extra_reasoning}, 'finish_reason': None}],
+                                }
+                                self._write_client(f'data: {json.dumps(r_evt, ensure_ascii=False)}\n\n'.encode('utf8'))
+                                already_streamed_role = True
+                            c1_delta: dict[str, Any] = {'content': chat_inline}
+                            if not already_streamed_role:
+                                c1_delta['role'] = 'assistant'
+                            c1 = {
+                                'id': stream_cid, 'object': 'chat.completion.chunk', 'created': stream_created, 'model': model_name,
+                                'choices': [{'index': 0, 'delta': c1_delta, 'finish_reason': None}],
+                            }
+                            c2 = {
+                                'id': stream_cid, 'object': 'chat.completion.chunk', 'created': stream_created, 'model': model_name,
+                                'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}],
+                            }
+                            self._write_client(f'data: {json.dumps(c1, ensure_ascii=False)}\n\ndata: {json.dumps(c2, ensure_ascii=False)}\n\ndata: [DONE]\n\n'.encode('utf8'))
+                        except _ClientDisconnected:
+                            state.inc('client_aborts')
+                        self.close_connection = True
+                        return
+                    return self._send_json(200, make_text_completion(model_name, chat_inline, usage, reasoning_content=all_reasoning))
+
             if tool_calls:
                 state.inc('anyof_calls')
                 matched_prep_id = None
@@ -2767,9 +2938,10 @@ def make_handler(state: StrictProxyState):
                         state.inc('client_aborts')
                         self.close_connection = True
                         return
+                post_role = 'user' if state.strata_mode else 'system'
                 reply_payload = _make_post_thinking_reply_payload(
                     payload, anyof_messages, all_reasoning, keep_tools=False,
-                    include_reasoning=True, trailing_system=True,
+                    include_reasoning=True, trailing_system=True, trailing_role=post_role,
                 )
                 reply_alt = _make_post_thinking_reply_payload(
                     payload, messages, all_reasoning, keep_tools=False,
@@ -2838,7 +3010,8 @@ def make_handler(state: StrictProxyState):
                     'Tool routing is complete (no tools needed). Ignore the JSON mode/tool formatting rules above and '
                     'respond directly in plain text/Markdown to the user\'s latest message. Never output JSON mode wrappers or <tool_call> tags.'
                 )
-                reply_payload['messages'] = list(anyof_messages) + [{'role': 'system', 'content': direct_note}]
+                post_role = 'user' if state.strata_mode else 'system'
+                reply_payload['messages'] = list(anyof_messages) + [{'role': post_role, 'content': direct_note}]
                 alt_payload = dict(reply_payload)
                 alt_payload['messages'] = _append_system_addendum(
                     messages,
@@ -2868,8 +3041,22 @@ def make_handler(state: StrictProxyState):
     return Handler
 
 
-def start_server(host: str, port: int, upstream: str, flag_file: Path, fallback_keep_tools: bool = False):
-    state = StrictProxyState(upstream, flag_file, fallback_keep_tools=fallback_keep_tools)
+def start_server(
+    host: str,
+    port: int,
+    upstream: str,
+    flag_file: Path,
+    fallback_keep_tools: bool = False,
+    strata_mode: bool = False,
+    default_off: bool = False,
+):
+    state = StrictProxyState(
+        upstream,
+        flag_file,
+        fallback_keep_tools=fallback_keep_tools,
+        strata_mode=strata_mode,
+        default_off=default_off,
+    )
     httpd = ThreadingHTTPServer((host, port), make_handler(state))
     return httpd, state
 
@@ -2881,10 +3068,20 @@ def main() -> None:
     ap.add_argument('--upstream', default='http://127.0.0.1:18082')
     ap.add_argument('--flag-file', type=Path, required=True)
     ap.add_argument('--fallback-keep-tools', action='store_true')
+    ap.add_argument('--strata', action='store_true')
+    ap.add_argument('--default-off', action='store_true')
     args = ap.parse_args()
     if args.host != '127.0.0.1':
         raise SystemExit('Refusing non-loopback bind')
-    httpd, _ = start_server(args.host, args.port, args.upstream, args.flag_file, fallback_keep_tools=args.fallback_keep_tools)
+    httpd, _ = start_server(
+        args.host,
+        args.port,
+        args.upstream,
+        args.flag_file,
+        fallback_keep_tools=args.fallback_keep_tools,
+        strata_mode=args.strata,
+        default_off=args.default_off,
+    )
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

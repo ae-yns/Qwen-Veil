@@ -1645,7 +1645,11 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
     const realQwenPosix = pathQ.join(userQ, '.qwen').replace(/\\/g, '/').replace(/^\/+/, '');
     const realQwenGlob = `//${realQwenPosix}/**`;
     const realMemPosix = pathQ.join(userQ, '.qwen', 'memories').replace(/\\/g, '/').replace(/^\/+/, '');
-    const volatileMemGlob = `//${volatileMemPosix.replace(/^\/+/, '')}/**`;
+    const volatileMemClean = volatileMemPosix.replace(/^\/+/, '');
+    const volatileMemGlob = `//${volatileMemClean}/**`;
+    const altDrivePath = (p) => (/^[A-Za-z]:\//.test(p)
+     ? (p[0] === p[0].toLowerCase() ? p[0].toUpperCase() : p[0].toLowerCase()) + p.slice(1)
+     : '');
     const denyRules = [
      ...QTC_ALL_MEMORY_TOOLS,
      `write_file(${realQwenGlob})`,
@@ -1659,13 +1663,28 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
      'edit(**/QWEN.local.md)',
     ];
     if (!personalized) {
-     for (const rt of ['read_file', 'grep_search', 'glob', 'list_directory', 'zoom_image']) {
-      denyRules.push(`${rt}(//${realMemPosix}/**)`, `${rt}(//${realMemPosix})`);
+     const realMemVariants = [realMemPosix, altDrivePath(realMemPosix)].filter(Boolean);
+     for (const mp of realMemVariants) {
+      for (const rt of ['read_file', 'grep_search', 'glob', 'list_directory', 'zoom_image']) {
+       denyRules.push(`${rt}(//${mp}/**)`, `${rt}(//${mp})`);
+      }
      }
     }
 
     // Inherit user's real Normal Chat permissions rules (read-only), then merge Temporary Chat exclusions (deny always wins!)
+    // When Personalized, also allow read-only tools on the mirrored volatile memories folder (outside TempFolder cwd,
+    // which otherwise triggers Qwen Code's `external_read` manual approval fallback even in Auto Mode).
     const userPerms = (userSettings?.permissions && typeof userSettings.permissions === 'object') ? userSettings.permissions : {};
+    const allowRules = [...(Array.isArray(userPerms.allow) ? userPerms.allow : [])];
+    if (personalized) {
+     const volMemVariants = [volatileMemClean, altDrivePath(volatileMemClean)].filter(Boolean);
+     for (const mp of volMemVariants) {
+      for (const rt of ['read_file', 'grep_search', 'glob', 'list_directory', 'zoom_image']) {
+       allowRules.push(`${rt}(//${mp}/**)`, `${rt}(//${mp})`);
+      }
+     }
+    }
+    const mergedAllow = [...new Set(allowRules)];
     const mergedDeny = [...new Set([...(Array.isArray(userPerms.deny) ? userPerms.deny : []), ...denyRules])];
     const autoHints = ['Loading installed skills via the skill tool (read-only SKILL.md lookup).'];
     if (process.env.VEIL_BROWSER === '1') {
@@ -1691,7 +1710,7 @@ app.post('/local-temporary-chat', mutate({ strict: true }), async (req, res) => 
      model: { name: activeModel },
      tools: { approvalMode: basaltCfg.defaultApproval || 'default', exclude: QTC_ALL_MEMORY_TOOLS },
      permissions: {
-      allow: Array.isArray(userPerms.allow) ? userPerms.allow : [],
+      allow: mergedAllow,
       ask: Array.isArray(userPerms.ask) ? userPerms.ask : [],
       deny: mergedDeny,
       autoMode: {
