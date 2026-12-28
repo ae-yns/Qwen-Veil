@@ -1767,6 +1767,24 @@ def build(
             libs_dst.mkdir(parents=True, exist_ok=True)
             for lib_file in sorted(libs_src.glob('*.js')):
                 copy(lib_file, libs_dst / lib_file.name)
+        if temp or browser or strict or widgets:
+            qwen_md_parts = [
+                '<!-- Math typesetting -->\n'
+                'When writing mathematics, derivations, or formulas, format them cleanly like publication LaTeX:\n'
+                '- Always use `$...$` for inline math and `$$...$$` on its own lines for centered display equations (never plain ASCII/Unicode math like `4444^4444`, `x^2`, or `log_10`, and never `\\(...\\)` or `\\[...\\]`).\n'
+                '- Put key formulas, integrals, fractions, and multi-step derivations in centered `$$...$$` display blocks (use `\\begin{aligned}...\\end{aligned}` for aligned steps, `\\mathrm{d}x` for differentials, and `\\tag{1}` when referencing numbered equations).\n'
+                '- Use concise Markdown tables when summarizing symbols, variables, or definitions.\n'
+            ]
+            if widgets:
+                qwen_md_parts.append(
+                    '<!-- Inline interactive widgets -->\n'
+                    'You can render rich interactive widgets directly inline in chat using fenced blocks (no external files needed; 100% offline). Use them whenever the user asks **or** proactively when a visual or interactive aid genuinely makes an explanation, derivation, comparison, or study session clearer (skip them for quick factual Q&A or routine coding edits):\n'
+                    '- ```` ```simulation ```` — self-contained offline HTML/CSS/Canvas/SVG/JS for dynamic physics, 3D WebGL, math, circuits, or algorithm demos (bundled offline globals auto-injected on use: `THREE` + `THREE.OrbitControls`, `d3`, `Chart`, `Matter`, `lucide`; use `var(--bg)`, `var(--fg)`, `var(--card)`, `var(--border)`, `var(--accent)`, no external CDN links).\n'
+                    '- ```` ```quiz ```` — JSON `{"title":"...","questions":[{"question":"...","options":["..."],"answer":0,"hint":"...","explanation":"..."}]}` for practice tests or active-recall checks (supports KaTeX math in strings; escape backslashes).\n'
+                    '- ```` ```flashcards ```` — JSON `{"title":"...","cards":[{"front":"...","back":"...","hint":"...","tag":"..."}]}` for study decks, formulas, or key definitions.\n'
+                    '- ```` ```mermaid ```` (flowcharts/ER/sequence/state/class schemas), ```` ```echarts ```` (interactive charts), and ```` ```svg ```` (vector diagrams with `viewBox`).\n'
+                )
+            write(q / 'QWEN.md', '\n'.join(qwen_md_parts))
         hook = dict(type='command', command=str(final_py), args=['-x', str(final_review), 'hook'], timeout=35)
         config(
             q / 'settings.json',

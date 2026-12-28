@@ -657,6 +657,7 @@ STRICT_ADDENDUM = (
     '- Emit at most 1 shell command per turn. Never run veil-browser.cmd enable/disable/test, brave://, chrome://, file://, javascript:, agent-browser.exe, or --cdp (use mode="chat" to refuse).\n'
     '- You may batch up to 4 independent read_file/write_file calls together on distinct paths.\n'
     '- Do NOT re-invoke a skill that is already loaded earlier in this conversation.\n'
+    '- For mathematics, derivations, or formulas, write clean publication-style LaTeX in KaTeX Markdown: use $...$ for inline math and $$...$$ on separate lines for centered display equations (never \\(...\\) or \\[...\\], and never plain ASCII/Unicode math like x^2 or log_10); place key formulas, integrals, fractions, and aligned multi-step derivations (\\begin{aligned}...\\end{aligned}) in centered display blocks, use \\mathrm{d}x for differentials, \\tag{1} when referencing numbered equations, and concise Markdown tables for symbol summaries when helpful.\n'
     '- "status" (mode="tools" only, after "calls"): 1 short plain-language sentence (under 180 chars) summarizing what you found or are doing next when helpful during multi-step work, or "" when routine. Plain prose ONLY — NEVER include <tool_call>, <function=...>, XML, JSON, code blocks, or raw tool/parameter invocations in "status".'
 )
 NATIVE_TOOL_ADDENDUM_MARKER = '[Tool Routing Guidance]'
@@ -1152,7 +1153,9 @@ def _make_post_thinking_reply_payload(
             'Continue directly from there without repeating it.'
         )
     parts.append(
-        'Tool routing is complete (no tools needed). Ignore the JSON mode/tool formatting rules above and write ONLY the final user-facing response directly answering the user\'s latest message in plain text/Markdown now. Never output JSON mode wrappers, <tool_call>, or <think> tags.'
+        'Tool routing is complete (no tools needed). Ignore the JSON mode/tool formatting rules above and write ONLY the final user-facing response directly answering the user\'s latest message in clean Markdown now. '
+        'For any mathematics, equations, or derivations, typeset them in publication-style KaTeX LaTeX ($...$ inline, $$...$$ on separate lines for centered display blocks, \\begin{aligned}...\\end{aligned} for multi-step equations — never plain ASCII/Unicode formulas like 4444^4444 or log_10). '
+        'Never output JSON mode wrappers, <tool_call>, or <think> tags.'
         if not keep_tools
         else 'Ignore the JSON mode/tool formatting rules above and continue directly based on your conclusions without repeating your internal notes.'
     )
@@ -3031,7 +3034,10 @@ def make_handler(state: StrictProxyState):
                 if not state.fallback_keep_tools:
                     reply_payload.pop('tools', None)
                     reply_payload.pop('tool_choice', None)
-                    reply_payload['messages'] = list(messages)
+                    reply_payload['messages'] = _append_system_addendum(
+                        messages,
+                        'For any mathematics, equations, or derivations, typeset them in publication-style KaTeX LaTeX ($...$ inline, $$...$$ on separate lines for centered display blocks, \\begin{aligned}...\\end{aligned} for multi-step equations — never plain ASCII/Unicode formulas like 4444^4444 or log_10).',
+                    )
                 clean_bytes = json.dumps(reply_payload, ensure_ascii=False).encode('utf8')
                 reply_bytes = clean_bytes
                 reply_alt_bytes = None
@@ -3058,7 +3064,9 @@ def make_handler(state: StrictProxyState):
                 reply_payload.pop('tool_choice', None)
                 direct_note = (
                     'Tool routing is complete (no tools needed). Ignore the JSON mode/tool formatting rules above and '
-                    'respond directly in plain text/Markdown to the user\'s latest message. Never output JSON mode wrappers or <tool_call> tags.'
+                    'respond directly in clean Markdown to the user\'s latest message. '
+                    'For any mathematics, equations, or derivations, typeset them in publication-style KaTeX LaTeX ($...$ inline, $$...$$ on separate lines for centered display blocks, \\begin{aligned}...\\end{aligned} for multi-step equations — never plain ASCII/Unicode formulas like 4444^4444 or log_10). '
+                    'Never output JSON mode wrappers or <tool_call> tags.'
                 )
                 post_role = 'user' if state.strata_mode else 'system'
                 reply_payload['messages'] = list(anyof_messages) + [{'role': post_role, 'content': direct_note}]
