@@ -10,7 +10,12 @@ for i, expected in enumerate(PRESETS.values(),1):
         assert select(None,None)==set(expected)
 with patch('builtins.input',side_effect=['5','1,3,4']):
     assert select(None,None)=={'temp','alerts','strict'}
-assert len(LOCAL)==11
+assert len(LOCAL)==12
+assert 'interactive-widgets' in LOCAL
+assert 'interactive-widgets' in PRESETS['full']
+assert 'interactive-widgets' in PRESETS['skills']
+assert 'interactive-widgets' in PRESETS['local']
+assert 'interactive-widgets' not in PRESETS['temporary']
 
 # Verify _carry_forward_user_data preserves all chats, memories, QWEN.md, custom skills, MCP settings, and BraveProfile
 with tempfile.TemporaryDirectory(prefix='veil-carry-test-') as td:
@@ -130,7 +135,9 @@ for arg in sys.argv[1:]:
     temp='temp' in selected
     strict='strict' in selected
     alerts='alerts' in selected
+    widgets='interactive-widgets' in selected
     assert {f.parent.name for f in q.glob('skills/*/SKILL.md')} == (set(LOCAL)&selected) | ({'agent-browser'} if browser else set())
+    assert (dst/'App/qwen-code/lib/web-shell/assets/veil-libs/three.min.js').is_file()==widgets
     assert (dst/'Profile/Qwen4-Local/Browser').exists()==browser
     assert (dst/'Profile/Qwen4-Local/DocumentTools/temporary_extract.py').exists()==temp
     assert (q/'qwen-review-v4.py').exists()==alerts
@@ -142,9 +149,10 @@ for arg in sys.argv[1:]:
     js=(dst/'App/qwen-code/lib/web-shell/assets'/m_js.group(1)).read_text('utf8')
     assert ('onClick:showLocalTemporaryChat' in js)==temp
     assert ('.jsx(LocalBrowserPermControl,' in js)==(browser or strict)
-    if temp or browser or strict:
+    if temp or browser or strict or widgets:
         assert ('VEIL_BROWSER_ENABLED=true' in js)==browser
         assert ('VEIL_STRICT_ENABLED=true' in js)==strict
+        assert 'veilNormalizeMath(' in js and 'veilRenderInteractiveBlock(' in js
     assert (dst/'Profile/Qwen4-Local/strict_proxy.py').is_file()==strict
     bset=json.loads((dst/'Profile/Qwen4-Local/Basalt-Ada/settings.json').read_text('utf8'))
     provs=bset['modelProviders']['openai']

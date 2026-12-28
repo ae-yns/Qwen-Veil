@@ -44,7 +44,11 @@ OFFICIAL_DESKTOP_EXE_SHA256 = '2f53b2a8010f9aa9d8a5c06e6521274a4d915b90b79389f4d
 UI_BROWSER_CHOICES = ('webview2', 'auto', 'brave', 'edge')
 
 MARK = '.veil-install.json'
-LOCAL = sorted(f.parent.name for f in (SRC / 'skills').glob('local-*/SKILL.md'))
+LOCAL = sorted(
+    f.parent.name
+    for f in (SRC / 'skills').glob('*/SKILL.md')
+    if f.parent.name != 'agent-browser'
+)
 CHOICES = ['temp', 'browser', 'alerts', 'strict'] + LOCAL
 PRESETS = {
     'full': CHOICES,
@@ -765,11 +769,11 @@ def select(preset: str | None, custom: str | None) -> set[str]:
     return set(items)
 
 
-def _feature_enabled(tag: str, temp: bool, browser: bool, strict: bool, alerts: bool) -> bool:
+def _feature_enabled(tag: str, temp: bool, browser: bool, strict: bool, alerts: bool, widgets: bool = False) -> bool:
     if tag == 'always':
         return True
     if tag == 'core':
-        return temp or browser or strict
+        return temp or browser or strict or widgets
     if tag == 'toolbar':
         return browser or strict
     if tag == 'temp':
@@ -895,6 +899,7 @@ def _patch_runtime_files(
     alerts: bool,
     node: Path,
     *,
+    widgets: bool = False,
     plan: patch_engine.PatchPlan,
 ) -> list[Path]:
     raw_server_inc = (SRC / 'chat/server.inc.js').read_text('utf8')
@@ -921,7 +926,7 @@ def _patch_runtime_files(
                 continue
             if name.startswith(('session-', 'chunk-I5DM')) and not temp:
                 continue
-            if name.startswith(('server-', 'acpAgent-')) and not (temp or browser or strict):
+            if name.startswith(('server-', 'acpAgent-')) and not (temp or browser or strict or widgets):
                 continue
             norm = []
             for entry in spec['edits']:
@@ -963,7 +968,7 @@ def _patch_runtime_files(
         target = app / key
         data = target.read_bytes()
         for offset, count, text, tag in sorted(norm, key=lambda e: e[0], reverse=True):
-            if not _feature_enabled(tag, temp, browser, strict, alerts):
+            if not _feature_enabled(tag, temp, browser, strict, alerts, widgets):
                 continue
             if offset < 0 or count < 0 or offset + count > len(data):
                 raise ValueError(f'Patch offset out of bounds in {key}: offset={offset}, count={count}, size={len(data)}')
@@ -1231,6 +1236,7 @@ def _verify_staged(
     browser = 'browser' in features
     strict = 'strict' in features
     alerts = 'alerts' in features
+    widgets = 'interactive-widgets' in features
     q = stage / 'Profile/.qwen'
     root = stage / 'Profile/Qwen4-Local'
     marker = json.loads((stage / MARK).read_text('utf8'))
@@ -1244,10 +1250,20 @@ def _verify_staged(
     eng_cfg = json.loads((stage / 'engine.json').read_text('utf8'))
     if eng_cfg.get('upstream') != expected_upstream or not eng_cfg.get('engine') or not isinstance(eng_cfg.get('autoSyncModels'), bool):
         raise ValueError('Invalid engine.json in staging')
-    expected_skills = (set(LOCAL) & features) | ({'agent-browser'} if browser else set()) | ({'interactive-widgets'} if (temp or browser or strict) else set())
+    expected_skills = (set(LOCAL) & features) | ({'agent-browser'} if browser else set())
     actual_skills = {f.parent.name for f in q.glob('skills/*/SKILL.md')}
     if actual_skills != expected_skills:
         raise ValueError(f'Skill mismatch in staging: {actual_skills} != {expected_skills}')
+    expected_libs = sorted(p.name for p in (SRC / 'chat/veil-libs').glob('*.js'))
+    libs_dst = stage / 'App/qwen-code/lib/web-shell/assets/veil-libs'
+    if widgets:
+        if not expected_libs:
+            raise ValueError('No bundled offline widget libraries found in chat/veil-libs')
+        actual_libs = sorted(p.name for p in libs_dst.glob('*.js')) if libs_dst.is_dir() else []
+        if actual_libs != expected_libs:
+            raise ValueError(f'Offline widget libraries mismatch in staging: {actual_libs} != {expected_libs}')
+    elif libs_dst.exists():
+        raise ValueError('Unexpected veil-libs directory in staging when interactive-widgets is unselected')
     if (root / 'Browser').exists() != browser:
         raise ValueError('Browser folder state mismatch in staging')
     if (root / 'DocumentTools/temporary_extract.py').exists() != temp:
@@ -1304,11 +1320,13 @@ def _verify_staged(
         raise ValueError('Temporary Chat button patch check failed in staging')
     if ('.jsx(LocalBrowserPermControl,' in js) != (browser or strict):
         raise ValueError('Toolbar browser/strict control patch check failed in staging')
-    if temp or browser or strict:
+    if temp or browser or strict or widgets:
         if ('VEIL_BROWSER_ENABLED=true' in js) != browser:
             raise ValueError('VEIL_BROWSER_ENABLED flag mismatch in staged bundle')
         if ('VEIL_STRICT_ENABLED=true' in js) != strict:
             raise ValueError('VEIL_STRICT_ENABLED flag mismatch in staged bundle')
+        if 'veilNormalizeMath(' not in js or 'veilRenderInteractiveBlock(' not in js:
+            raise ValueError('Math normalization or interactive widget renderer hook missing in staged bundle')
     if (root / 'strict_proxy.py').is_file() != strict:
         raise ValueError('strict_proxy.py presence mismatch in staging')
     bset = json.loads((root / 'Basalt-Ada/settings.json').read_text('utf8'))
@@ -1549,7 +1567,7 @@ def build(
     smoke_test_server: bool | None = None,
 ) -> Path | None:
     """Stage, patch, verify in a disposable temp folder, and atomically promote into dst."""
-    temp, browser, alerts, strict = [k in features for k in ('temp', 'browser', 'alerts', 'strict')]
+    temp, browser, alerts, strict, widgets = [k in features for k in ('temp', 'browser', 'alerts', 'strict', 'interactive-widgets')]
     if dst.is_symlink() or (hasattr(dst, 'is_junction') and dst.is_junction()):
         raise ValueError('Destination must not be a symlink or junction.')
     if dst.is_relative_to(runtime) or dst.is_relative_to(SRC):
@@ -1703,7 +1721,7 @@ def build(
             copy(desktop_exe_src, stage / 'App/qwen-code-desktop.exe')
 
         print('Applying Qwen Veil patches and verifying JavaScript syntax...', flush=True)
-        _patch_runtime_files(app, files, final_py, final_review, temp, browser, strict, alerts, node, plan=plan)
+        _patch_runtime_files(app, files, final_py, final_review, temp, browser, strict, alerts, node, widgets=widgets, plan=plan)
 
         for folder in (stage / 'Workspace', stage / 'Conversations', profile / 'AppData/Local/Temp', profile / 'AppData/Roaming'):
             folder.mkdir(parents=True, exist_ok=True)
@@ -1741,14 +1759,14 @@ def build(
             )
         for skill in features.intersection(LOCAL):
             copy(SRC / 'skills' / skill / 'SKILL.md', q / 'skills' / skill / 'SKILL.md')
-        if temp or browser or strict:
-            copy(SRC / 'skills/interactive-widgets/SKILL.md', q / 'skills/interactive-widgets/SKILL.md')
+        if widgets:
             libs_src = SRC / 'chat/veil-libs'
-            if libs_src.is_dir():
-                libs_dst = app / 'lib/web-shell/assets/veil-libs'
-                libs_dst.mkdir(parents=True, exist_ok=True)
-                for lib_file in sorted(libs_src.glob('*.js')):
-                    copy(lib_file, libs_dst / lib_file.name)
+            if not libs_src.is_dir():
+                raise ValueError(f'Missing bundled offline widget libraries directory: {libs_src}')
+            libs_dst = app / 'lib/web-shell/assets/veil-libs'
+            libs_dst.mkdir(parents=True, exist_ok=True)
+            for lib_file in sorted(libs_src.glob('*.js')):
+                copy(lib_file, libs_dst / lib_file.name)
         hook = dict(type='command', command=str(final_py), args=['-x', str(final_review), 'hook'], timeout=35)
         config(
             q / 'settings.json',

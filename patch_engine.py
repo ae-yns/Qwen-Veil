@@ -162,11 +162,11 @@ def _unique_capture(pattern: bytes, data: bytes, group: str, label: str, *, star
     return next(iter(vals))
 
 
-def _feature_enabled(tag: str, temp: bool, browser: bool, strict: bool, alerts: bool) -> bool:
+def _feature_enabled(tag: str, temp: bool, browser: bool, strict: bool, alerts: bool, widgets: bool = False) -> bool:
     if tag == 'always':
         return True
     if tag == 'core':
-        return temp or browser or strict
+        return temp or browser or strict or widgets
     if tag == 'toolbar':
         return browser or strict
     if tag == 'temp':
@@ -1187,13 +1187,14 @@ def plan_patches(
     is_pinned = bool(pinned_manifest and manifest_sha256 == pinned_manifest)
 
     if features is None:
-        temp = browser = strict = alerts = True
+        temp = browser = strict = alerts = widgets = True
     else:
         temp = 'temp' in features
         browser = 'browser' in features
         strict = 'strict' in features
         alerts = 'alerts' in features
-    need_core = temp or browser or strict
+        widgets = 'interactive-widgets' in features
+    need_core = temp or browser or strict or widgets
     need_toolbar = browser or strict
 
     resolved_files: list[ResolvedFilePatch] = []

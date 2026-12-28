@@ -14,8 +14,8 @@ Veil installs into its own isolated working copy (`%LOCALAPPDATA%\Qwen Veil` by 
 - **Multi-Engine & Multi-Model Support (`engine.json`):** Works out of the box with **Basalt (`:8080`)**, **Basalt-Ada (`:18082`)**, **Strata (`:8080`)**, **LM Studio (`:1234`)**, **llama.cpp / llama-server (`:8080`)**, **Ollama (`:11434`)**, **vLLM (`:8000`)**, or any custom local/LAN OpenAI-compatible endpoint. Add multiple models during setup or anytime via `[M] Models` in the Veil console, and optionally auto-sync newly loaded models from `/v1/models` on startup and in Temporary Chat.
 - **Temporary Chat (`temp`):** Runs Qwen Code Desktop's **exact native Normal Chat UI and ACP engine** inside an isolated disposable sub-daemon (`%TEMP%` volatile home with zero history or memory writes), giving Temporary Chat full parity with Normal Chat (tool call cards, diffs, thinking blocks, context window ring & token breakdown, native permission cards, `AskUserQuestion`, `@` mentions, `/` slash commands, attachments, right panel, and live model/reasoning-effort switching) under a single-row Temporary Chat header bar with `Unpersonalized` / `Personalized` read-only memory mirror, `Temp folder` / workspace switcher, `All tools` / `No tools` / skills selector, one-click full-fidelity **Save to normal chat**, `Clear`, and `End & clear` process-tree cleanup. Unified `acpAgent` permission rules keep `default`, `auto-edit`, `auto`, `yolo`, and `plan` behavior consistent across both Normal Chat and Temporary Chat while enforcing all Temporary Chat privacy exclusions.
 - **Strict `anyOf` Tool Proxy (`strict`, `Strict: ON` default):** Standalone loopback OpenAI-compatible proxy (`chat/strict_proxy.py` on `127.0.0.1:18083` -> your configured engine) that works **with or without Brave / `agent-browser`**. Preserves full native tool and parameter documentation (including Windows shell quoting rules and `ask_user_question`), splits `skill` routing cleanly (and excludes already-loaded skills from subsequent `anyOf` turns), batches up to 4 parallel read/search/write calls, keeps prompts KV-cache-stable (~99.6% Step-2 KV reuse on Basalt-Ada/llama.cpp), cancels upstream generation immediately on Stop/disconnect, guards post-thinking replies against reasoning echoes or empty stops, and supports live mid-run **Strict: ON / OFF** switching. Measured at **`194/209 (92.8%)`** across the isolated tool-calling matrix (`100%` on skill routing and file ops) and **`4/4`** unseen multi-turn real-work workflows on **Qwen4-35B-A3B (`Q4_K_XL`)**. See [BENCHMARKS.md](BENCHMARKS.md).
-- **Offline Interactive Widgets & Publication-Style LaTeX Math (`client.inc.js` + `chat/veil-libs/`):** Normalizes `\[...\]`, `\(...\)`, single-line `$$...$$`, and bare `\begin{aligned}`/`\begin{equation}` environments into centered KaTeX display/inline math (preserving code blocks and currency), forwards trusted `http:`/`https:`/`mailto:` links from Temporary Chat to the OS browser while keeping the offline lock intact, and renders inline fenced widgets 100% offline under `default-src 'none'` CSP: ```` ```simulation ```` (with auto-injected offline **Three.js + OrbitControls**, **D3**, **Chart.js**, **Matter.js**, and **Lucide**, off-screen/hidden-tab auto-pause + manual Pause/Resume, resize-loop guard, and inline error banner), ```` ```quiz ```` (with single-backslash LaTeX-in-JSON auto-repair, hints, and scoring), ```` ```flashcards ````, and script-disabled ```` ```svg ```` vector diagrams (missing `viewBox` auto-synthesis, zoom, backdrop toggle, and Save `.svg`).
-- **13 Tuned Skills (`skills/`):** 11 offline local workflows for documents, OCR, LaTeX, data, math, charts, and ML, 1 inline `interactive-widgets` skill, plus 1 isolated web-browsing skill (`agent-browser`).
+- **Offline Interactive Widgets & Publication-Style LaTeX Math (`client.inc.js` + `chat/veil-libs/`):** Normalizes `\[...\]`, `\(...\)`, single-line `$$...$$`, and bare `\begin{aligned}`/`\begin{equation}` environments into centered KaTeX display/inline math (preserving code blocks and currency), forwards trusted `http:`/`https:`/`mailto:` links from Temporary Chat to the OS browser while keeping the offline lock intact, and renders inline fenced widgets 100% offline under `default-src 'none'` CSP: ```` ```simulation ```` (with auto-injected offline **Three.js + OrbitControls**, **D3**, **Chart.js**, **Matter.js**, and **Lucide**, off-screen/hidden-tab auto-pause + manual Pause/Resume, resize-loop guard, and inline error banner), ```` ```quiz ```` (with single-backslash LaTeX-in-JSON auto-repair, hints, and scoring), ```` ```flashcards ````, and script-disabled ```` ```svg ```` vector diagrams (missing `viewBox` auto-synthesis, zoom, backdrop toggle, and Save `.svg`). All 5 offline libraries are bundled in `chat/veil-libs/` and installed automatically whenever the optional `interactive-widgets` skill is selected (no internet needed during setup).
+- **13 Tuned Optional Skills (`skills/`):** 11 offline `local-*` workflows for documents, OCR, LaTeX, data, math, charts, and ML, 1 optional `interactive-widgets` skill (with 5 bundled offline JS libraries), plus 1 isolated web-browsing skill (`agent-browser`). Every skill is individually toggleable in Setup.
 - **Isolated Brave Browser (`browser`):** Dedicated `BraveProfile` separate from your daily browser, per-action permission controls (`Ask to download`, `Auto-save OFF`), and a code-level `VEIL_BROWSER_AGENT=1` guard preventing the model from changing browser permissions or launching raw CDP.
   Open Brave’s Downloads page with **Ctrl+J** to watch native downloads during the session. With Auto-save off, approved web downloads open Brave’s Save As dialog. Veil removes the disposable browser profile on close and keeps the files you saved outside it. Downloads generated inside the page can use the separate Veil Save As dialog in approval mode. Check those transfers with `download-status`.
 - **Native Permission & Completion Alerts (`alerts`):** Windows notification helper and generated chime tone with live `[A]` toggle and `[T]` preview, using `windowsHide` hook patching (both `0.30.9` and split-chunk `0.31.1+`) so Windows hooks never flash CMD/Terminal windows (including on Python 3.13.0 venvs).
@@ -23,11 +23,11 @@ Veil installs into its own isolated working copy (`%LOCALAPPDATA%\Qwen Veil` by 
 
 ## Included skills (13)
 
-The 11 `local-*` skills are portable, offline-first `SKILL.md` workflows designed for local Python/CLI toolchains (no private helper binaries or fonts are bundled; install the underlying libraries in your working environment as needed). `interactive-widgets` is installed whenever Veil chat features are enabled, and `agent-browser` is installed with the `browser` component.
+All 12 offline skills (`interactive-widgets` + the 11 `local-*` skills) are optional, individually selectable components in the Setup wizard and CLI (included by default in the `full`, `skills`, and `local` presets, and omitted from `temporary`). When `interactive-widgets` is selected, Setup installs both `skills/interactive-widgets/SKILL.md` and the 5 bundled offline JS libraries (`three.min.js`, `d3.min.js`, `chart.min.js`, `matter.min.js`, `lucide.min.js`) into `App\qwen-code\lib\web-shell\assets\veil-libs\` automatically. The 11 `local-*` skills are portable, offline-first `SKILL.md` workflows designed for local Python/CLI toolchains (no private helper binaries or fonts are bundled; install the underlying libraries in your working environment as needed). `agent-browser` is installed with the `browser` component.
 
 | Skill | Component | What it covers |
 |---|---|---|
-| `interactive-widgets` | `temp` / `browser` / `strict` | Inline offline `simulation` (Three.js, D3, Chart.js, Matter.js, Lucide), `quiz`, `flashcards`, `svg`, `mermaid`, and `echarts` widgets directly inside chat |
+| `interactive-widgets` | `interactive-widgets` | Optional inline offline `simulation` (bundles & installs Three.js + OrbitControls, D3, Chart.js, Matter.js, Lucide), `quiz`, `flashcards`, `svg`, `mermaid`, and `echarts` widgets directly inside chat |
 | `agent-browser` | `browser` | Live web search, opening HTTPS URLs, inspecting links/tabs, filling forms, visual checks, and guarded downloads in isolated Brave |
 | `local-pdf` | `local-pdf` | Extract selectable text/tables/links, create, merge, split, rotate, reorder, and verify digital `.pdf` files (`pypdf`, ReportLab) |
 | `local-ocr` | `local-ocr` | Transcribe text from images, photos, screenshots, handwriting, and scanned/image-only PDFs offline (Tesseract) |
@@ -42,6 +42,16 @@ The 11 `local-*` skills are portable, offline-first `SKILL.md` workflows designe
 | `local-machine-learning` | `local-machine-learning` | Train, tune, cross-validate, and evaluate tabular ML models (classification, regression, clustering, out-of-sample scoring with `scikit-learn`) |
 
 For full component details and maintenance notes, see [INTEGRATION.md](INTEGRATION.md).
+
+## Tested Qwen Code Desktop versions
+
+| Qwen Code Desktop | Patch Mode | Status | Details |
+|---|---|---|---|
+| **`0.33.1`** (`ea451e9a4d78`) | Dynamic (`patch_engine.py`) | **Verified** | `37 edits / 11 files` (split hook chunks + updated toolbar/session anchors); verified with live staging self-test, headless Edge E2E (Normal Chat, Temporary Chat, LaTeX math, offline widgets + off-screen auto-pause, external links), and live Desktop upgrade |
+| **`0.31.1`** (`c14970955123`) | Dynamic (`patch_engine.py`) | **Verified** | `37 edits / 11 files` (split hook launcher/supervisor chunks); verified against clean official installer via `patch_engine` + staging/smoke tests |
+| **`0.30.9`** (`07cb75e1f5f8`) | Pinned baseline (`patches/*.json`) | **Verified** | `37 edits / 10 files`, SHA-256-verified official installer & manifest; pinned `patches/*.json` synced to include offline interactive widgets, LaTeX math, unified `acpAgent` permissions, and deduplicated alerts |
+| **`0.29.10`** (`86ea6cbe6eae`) and older | — | **Not supported** | Predates the `0.30.9` web-shell UI and ACP architecture; fails closed cleanly during preflight (`7` anchor errors) without modifying any files |
+| **Newer (`> 0.33.1`)** | Dynamic (`--download-latest`) | **Auto-patch / fail-closed** | Dynamically calculates all offsets and runs a live headless staging server self-test before promoting; aborts cleanly if any upstream anchor changed |
 
 ## Requirements
 
@@ -72,11 +82,11 @@ No model weights or upstream Qwen binaries are bundled in this repository. Durin
 
 | Preset | What it installs |
 |---|---|
-| `full` | Temporary Chat, Isolated Brave (`agent-browser`), all 11 local skills, Strict Tools Proxy, and alerts |
-| `temporary` | Temporary Chat, attachment readers, and Strict Tools Proxy (no Brave required) |
-| `skills` | All 11 local skills, `agent-browser` with Brave controls, and Strict Tools Proxy |
-| `local` | All 11 offline local skills and Strict Tools Proxy without browser integration |
-| *(custom)* | Any combination of the 15 components (`temp`, `browser`, `alerts`, `strict`, and each `local-*` skill) |
+| `full` | Temporary Chat, Isolated Brave (`agent-browser`), all 12 optional offline skills (`interactive-widgets` + 11 `local-*` skills, plus the 5 bundled offline JS libraries), Strict Tools Proxy, and alerts |
+| `temporary` | Temporary Chat, attachment readers, and Strict Tools Proxy (no Brave or optional skills required) |
+| `skills` | All 12 optional offline skills (`interactive-widgets` + 11 `local-*`), `agent-browser` with Brave controls, and Strict Tools Proxy |
+| `local` | All 12 optional offline skills (`interactive-widgets` + 11 `local-*`) and Strict Tools Proxy without browser integration |
+| *(custom)* | Any combination of the 16 components (`temp`, `browser`, `alerts`, `strict`, `interactive-widgets`, and each `local-*` skill) |
 
 ### Command line
 
@@ -126,13 +136,13 @@ Close temporary chats, the dedicated Brave window, and the Veil window (`Window-
 - `Qwen-Veil-Setup.cmd`, `veil_setup_gui.py`: unified Windows Setup wizard (GUI + CLI dispatcher, Brave/7-Zip preflight, engine auto-detection, official `0.30.9` verified downloader)
 - `setup_veil.py`, `patch_engine.py`, `check_runtime.py`: disposable-staging atomic installer, dynamic anchor-based offset calculator & fail-closed compatibility engine, SHA-256 verifier, live staging self-tester, and rewind engine
 - `Veil.py`: isolated Veil server, strict-proxy supervisor, and offline-locked Brave/Edge UI launcher
-- `patches/`: 8 feature-tagged patch specs pinned to Qwen Code Desktop `0.30.9` (including `windowsHide` fix for `0.30.9` Windows hooks)
-- `chat/`: Temporary Chat client/server fragments, attachment extractor, and `strict_proxy.py`
+- `patches/`: 8 feature-tagged patch specs pinned to Qwen Code Desktop `0.30.9` (synced with `patch_engine.py`, including offline widgets, LaTeX math, unified permissions, and `windowsHide` fix)
+- `chat/`: Temporary Chat client/server fragments, attachment extractor, `strict_proxy.py`, `download_veil_libs.py`, and `veil-libs/` (5 bundled offline MIT/ISC JS libraries)
 - `browser/`: isolated Brave wrapper (`agent-browser`), download/approval pipe, and DuckDuckGo helper
-- `skills/`: 12 tuned `SKILL.md` skill definitions (`agent-browser` + 11 `local-*` skills)
+- `skills/`: 13 tuned `SKILL.md` skill definitions (`agent-browser`, `interactive-widgets`, + 11 `local-*` skills)
 - `alerts/`: Windows notification hook helper and audio tone generator
 - `optional/`: opt-in Admin Windows Firewall rule and rewind scripts for native `qwen-code-desktop.exe`
-- `tests/`: menu/component installer checks (`components.py`) and browser download/approval tests (`downloads.py`)
+- `tests/`: installer/component (`components.py`), SSE streaming (`test_streaming.py`), tool rejection (`approval_rejection.py`), desktop alerts (`desktop_alerts.py`), and browser download/approval (`downloads.py`) checks
 
 ## Documentation & License
 

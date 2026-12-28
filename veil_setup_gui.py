@@ -46,6 +46,7 @@ WARN = '#fbbf24'
 ERR = '#f87171'
 
 SKILL_LABELS: dict[str, str] = {
+    'interactive-widgets': 'Interactive widgets (3D/Quiz/SVG + offline libs)',
     'local-pdf': 'PDF (read, merge, split)',
     'local-ocr': 'OCR (images & scans)',
     'local-docx': 'Word (.docx)',
@@ -469,8 +470,8 @@ class VeilSetupApp:
         tk.Label(p_row, text='Presets:', bg=CARD, fg=MUTED, font=('Segoe UI', 9)).pack(side='left', padx=(0, 6))
         for label, key in [('Full Veil', 'full'), ('Temporary Chat', 'temporary'), ('All Skills', 'skills'), ('Local Only', 'local')]:
             self._mk_btn(p_row, label, lambda k=key: self._apply_preset(k), small=True).pack(side='left', padx=(0, 6))
-        self._mk_btn(p_row, 'All Local Skills', lambda: self._set_local_skills(True), small=True).pack(side='right')
-        self._mk_btn(p_row, 'Clear Local Skills', lambda: self._set_local_skills(False), small=True).pack(side='right', padx=(0, 6))
+        self._mk_btn(p_row, 'All Offline Skills', lambda: self._set_local_skills(True), small=True).pack(side='right')
+        self._mk_btn(p_row, 'Clear Offline Skills', lambda: self._set_local_skills(False), small=True).pack(side='right', padx=(0, 6))
 
         core_row = tk.Frame(c4, bg=CARD)
         core_row.pack(fill='x', pady=(0, 6))
@@ -1406,13 +1407,13 @@ def main() -> None:
     app = VeilSetupApp(root, smoke_test=smoke)
     if smoke:
         app._apply_preset('full')
-        assert app.feat_vars['strict'].get() and app.feat_vars['browser'].get()
+        assert app.feat_vars['strict'].get() and app.feat_vars['browser'].get() and app.feat_vars['interactive-widgets'].get()
         app._apply_preset('local')
-        assert app.feat_vars['strict'].get() and not app.feat_vars['browser'].get() and not app.feat_vars['temp'].get()
+        assert app.feat_vars['strict'].get() and app.feat_vars['interactive-widgets'].get() and not app.feat_vars['browser'].get() and not app.feat_vars['temp'].get()
         app._apply_preset('temporary')
-        assert app.feat_vars['temp'].get() and app.feat_vars['strict'].get() and not app.feat_vars['browser'].get()
+        assert app.feat_vars['temp'].get() and app.feat_vars['strict'].get() and not app.feat_vars['browser'].get() and not app.feat_vars['interactive-widgets'].get()
         app._apply_preset('skills')
-        assert app.feat_vars['browser'].get() and app.feat_vars['strict'].get()
+        assert app.feat_vars['browser'].get() and app.feat_vars['strict'].get() and app.feat_vars['interactive-widgets'].get()
         app._apply_preset('full')
         app.model_var.set('model-a, model-b')
         app._add_model_from_input()

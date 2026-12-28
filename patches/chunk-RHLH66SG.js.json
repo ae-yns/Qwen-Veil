@@ -3,9 +3,9 @@
   "edits": [
     {
       "offset": 83571,
-      "count": 120,
+      "count": 78,
       "feature": "alerts",
-      "text": "const waiting=this.mediator.request(record,this.permissionTimeoutMs);\nlet stopPopup;\ntry{\n if(!appClientId&&!backgroundWorkflowApproval&&!backgroundTurn&&!goalTurnId) {\n  try{stopPopup=qLocalPendingPopup(this.mediator,record,entry,params.toolCall,options)}catch{}\n }\n return resolutionToAcpResponse(await waiting)\n}finally{stopPopup?.()}"
+      "text": "const waiting=this.mediator.request(record,this.permissionTimeoutMs);\nlet stopPopup,resolution;\ntry{\n if(!appClientId&&!backgroundWorkflowApproval&&!backgroundTurn&&!goalTurnId) {\n  try{stopPopup=qLocalPendingPopup(this.mediator,record,entry,params.toolCall,options)}catch{}\n }\n resolution=await waiting;\n}finally{stopPopup?.()}"
     },
     {
       "offset": 151214,

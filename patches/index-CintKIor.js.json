@@ -8,6 +8,18 @@
       "text": "(typeof location!==\"undefined\"&&new URL(this.baseUrl||\"/\",location.href).origin===location.origin&&(localTemporaryClient=this)),"
     },
     {
+      "offset": 4079784,
+      "count": 122,
+      "feature": "core",
+      "text": "(a?.renderCodeBlock?.({language:p,resolvedLanguage:f,className:e,code:l,isStreaming:!!n,isIncomplete:!!s,source:r,theme:o})??veilRenderInteractiveBlock({language:p,resolvedLanguage:f,className:e,code:l,isStreaming:!!n,isIncomplete:!!s,source:r,theme:o}))"
+    },
+    {
+      "offset": 4083750,
+      "count": 81,
+      "feature": "core",
+      "text": "veilNormalizeMath(f&&n&&p?.transformMarkdown?p.transformMarkdown(f,{source:n,isStreaming:s===!0}):f)"
+    },
+    {
       "offset": 6319137,
       "count": 0,
       "feature": "toolbar",
@@ -53,7 +65,7 @@
       "offset": 8889418,
       "count": 0,
       "feature": "core",
-      "text": "\n\nconst VEIL_REACT=u,VEIL_DOM=Jd,VEIL_ROOT=zJ,VEIL_JSX=i,VEIL_MD=BRn,VEIL_GFM=g8e,VEIL_MODE_ICONS=P5s;\n/*VEIL_CLIENT*/\n"
+      "text": "\n\nconst VEIL_REACT=u,VEIL_DOM=Jd,VEIL_ROOT=zJ,VEIL_JSX=i,VEIL_MD=BRn,VEIL_GFM=g8e,VEIL_MODE_ICONS=P5s,VEIL_RICH_MD=hm;\n/*VEIL_CLIENT*/\n"
     }
   ]
 }
