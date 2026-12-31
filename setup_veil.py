@@ -1001,13 +1001,16 @@ def _patch_runtime_files(
     if temp and plan.server_chunks.get('tokens') and plan.server_chunks.get('thresholds'):
         tok_url = (app / 'lib/chunks' / plan.server_chunks['tokens']).resolve().as_uri()
         thr_url = (app / 'lib/chunks' / plan.server_chunks['thresholds']).resolve().as_uri()
+        tok_text_exp = plan.server_chunks.get('tokens_text_export', 'estimateContextTextTokens')
+        tok_content_exp = plan.server_chunks.get('tokens_content_export', 'estimateContentTokens')
+        thr_exp = plan.server_chunks.get('thresholds_export', 'computeThresholds')
         check_js = (
             f"const a = await import({json.dumps(tok_url)});"
             f"const b = await import({json.dumps(thr_url)});"
-            "if (typeof a.estimateContextTextTokens !== 'function' || typeof a.estimateContentTokens !== 'function') "
+            f"if (typeof a[{json.dumps(tok_text_exp)}] !== 'function' || typeof a[{json.dumps(tok_content_exp)}] !== 'function') "
             "throw new Error('Missing token estimator exports');"
-            "if (typeof b.computeThresholds !== 'function') throw new Error('Missing computeThresholds export');"
-            "const t = b.computeThresholds(131072);"
+            f"if (typeof b[{json.dumps(thr_exp)}] !== 'function') throw new Error('Missing computeThresholds export');"
+            f"const t = b[{json.dumps(thr_exp)}](131072);"
             "if (!t || typeof t.hard !== 'number') throw new Error('Unexpected computeThresholds result');"
         )
         run(str(node), '--input-type=module', '-e', check_js, stdout=subprocess.DEVNULL)

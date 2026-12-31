@@ -1,6 +1,6 @@
 # Qwen Veil for Windows
 
-Qwen Veil is a modular, privacy-focused customization suite for [Qwen Code](https://github.com/QwenLM/qwen-code) Desktop (`0.30.9+`, Windows x64 — pinned `0.30.9` plus verified dynamic patching on `0.31.1` and `0.33.1`) built for local OpenAI-compatible inference engines (**Basalt**, **Basalt-Ada**, **Strata**, **LM Studio**, **llama.cpp**, **Ollama**, **vLLM**, or any custom OpenAI-compatible URL), featuring a customized isolated Brave integration powered by [Vercel's Agent Browser](https://github.com/vercel-labs/agent-browser).
+Qwen Veil is a modular, privacy-focused customization suite for [Qwen Code](https://github.com/QwenLM/qwen-code) Desktop (`0.30.9+`, Windows x64 — pinned `0.30.9` plus verified dynamic patching on `0.31.1`, `0.33.1`, and `0.35.0`) built for local OpenAI-compatible inference engines (**Basalt**, **Basalt-Ada**, **Strata**, **LM Studio**, **llama.cpp**, **Ollama**, **vLLM**, or any custom OpenAI-compatible URL), featuring a customized isolated Brave integration powered by [Vercel's Agent Browser](https://github.com/vercel-labs/agent-browser).
 
 Veil installs into its own isolated working copy (`%LOCALAPPDATA%\Qwen Veil` by default) with a separate profile, workspace, and conversations folder, leaving your upstream Qwen Code Desktop installation untouched.
 
@@ -47,11 +47,12 @@ For full component details and maintenance notes, see [INTEGRATION.md](INTEGRATI
 
 | Qwen Code Desktop | Patch Mode | Status | Details |
 |---|---|---|---|
+| **`0.35.0`** (`908bb6258c10`) | Dynamic (`patch_engine.py`) | **Verified** | `37 edits / 11 files` (full identifier-minified backend chunks via `keepNames` export/import resolution + isolated lexical server binding wrapper + updated sidebar New Session component anchor); verified with live staging self-test, unified permission/memory/refusal/alert Node tests, live Unpersonalized/Personalized Temporary Chat + `Save to normal chat`, live `--update` carry-forward, and headless Edge E2E |
 | **`0.33.1`** (`ea451e9a4d78`) | Dynamic (`patch_engine.py`) | **Verified** | `37 edits / 11 files` (split hook chunks + updated toolbar/session anchors); verified with live staging self-test, headless Edge E2E (Normal Chat, Temporary Chat, LaTeX math, offline widgets + off-screen auto-pause, external links), and live Desktop upgrade |
 | **`0.31.1`** (`c14970955123`) | Dynamic (`patch_engine.py`) | **Verified** | `37 edits / 11 files` (split hook launcher/supervisor chunks); verified against clean official installer via `patch_engine` + staging/smoke tests |
 | **`0.30.9`** (`07cb75e1f5f8`) | Pinned baseline (`patches/*.json`) | **Verified** | `37 edits / 10 files`, SHA-256-verified official installer & manifest; pinned `patches/*.json` synced to include offline interactive widgets, LaTeX math, unified `acpAgent` permissions, and deduplicated alerts |
 | **`0.29.10`** (`86ea6cbe6eae`) and older | — | **Not supported** | Predates the `0.30.9` web-shell UI and ACP architecture; fails closed cleanly during preflight (`7` anchor errors) without modifying any files |
-| **Newer (`> 0.33.1`)** | Dynamic (`--download-latest`) | **Auto-patch / fail-closed** | Dynamically calculates all offsets and runs a live headless staging server self-test before promoting; aborts cleanly if any upstream anchor changed |
+| **Newer (`> 0.35.0`)** | Dynamic (`--download-latest`) | **Auto-patch / fail-closed** | Dynamically resolves minified & unminified chunk offsets, exports, and bindings and runs a live headless staging server self-test before promoting; aborts cleanly if any upstream anchor changed |
 
 ## Requirements
 

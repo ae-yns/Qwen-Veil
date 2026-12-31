@@ -198,6 +198,88 @@ def _find_unique_chunk(chunks: dict[str, bytes], role: str, predicate: Callable[
     return hits[0]
 
 
+def _parse_braced_bindings(raw: bytes) -> list[tuple[str, str]]:
+    """Parse JS `a,b as c` import/export specifier list into [(source, alias), ...]."""
+    out: list[tuple[str, str]] = []
+    for part in raw.decode('ascii', 'ignore').split(','):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.fullmatch(r'([A-Za-z_$][A-Za-z0-9_$]*)(?:\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*))?', part)
+        if m:
+            src = m.group(1)
+            dst = m.group(2) or src
+            out.append((src, dst))
+    return out
+
+
+def _resolve_export_alias(data: bytes, orig_name: str) -> str | None:
+    """Resolve exported symbol name for `orig_name` across unminified and keepNames-minified chunks."""
+    exp_matches = list(re.finditer(rb'export\{([^}]+)\}', data))
+    if not exp_matches:
+        return None
+    all_exports: list[tuple[str, str]] = []
+    for m in exp_matches:
+        all_exports.extend(_parse_braced_bindings(m.group(1)))
+
+    # 1. Direct / unminified export
+    direct = {dst for _, dst in all_exports if dst == orig_name}
+    if len(direct) == 1:
+        return orig_name
+
+    # 2. Minified with esbuild keepNames: fn(local,"orig_name") or var local=class...{static{fn(this,"orig_name")
+    esc = re.escape(orig_name.encode('ascii'))
+    locals_found: set[str] = set()
+    for m in re.finditer(IDENT + rb'\((?P<loc>' + IDENT + rb'),"' + esc + rb'"\)', data):
+        loc = m.group('loc').decode('ascii')
+        if loc != 'this':
+            locals_found.add(loc)
+    for m in re.finditer(
+        rb'(?:var|let|const)\s+(?P<loc>' + IDENT + rb')=class[^{]*\{static\{' + IDENT + rb'\(this,"' + esc + rb'"\)',
+        data,
+    ):
+        locals_found.add(m.group('loc').decode('ascii'))
+
+    exported = {dst for src, dst in all_exports if src in locals_found}
+    if len(exported) == 1:
+        return next(iter(exported))
+    return None
+
+
+def _resolve_import_binding(
+    chunks: dict[str, bytes],
+    importer_bytes: bytes,
+    orig_name: str,
+    label: str,
+) -> str:
+    """Resolve the local identifier in `importer_bytes` bound to `orig_name` (imported or local)."""
+    # Find all chunks exporting `orig_name` and check which one `importer_bytes` imports from.
+    found: set[str] = set()
+    for key, cdata in chunks.items():
+        if orig_name.encode('ascii') not in cdata:
+            continue
+        exp_alias = _resolve_export_alias(cdata, orig_name)
+        if not exp_alias:
+            continue
+        cname = Path(key).name.encode('ascii')
+        for m in re.finditer(rb'import\{([^}]+)\}from"\./' + re.escape(cname) + rb'"', importer_bytes):
+            for src, dst in _parse_braced_bindings(m.group(1)):
+                if src == exp_alias:
+                    found.add(dst)
+    if len(found) == 1:
+        return next(iter(found))
+    if len(found) > 1:
+        raise _AnchorError(f'{label}: multiple import bindings for {orig_name!r}: {sorted(found)}')
+
+    # Fallback: defined or imported by original name inside `importer_bytes` itself
+    esc = re.escape(orig_name.encode('ascii'))
+    if re.search(rb'\b(?:function|class|const|let|var)\s+' + esc + rb'\b', importer_bytes) or re.search(
+        rb'import\{[^}]*\b' + esc + rb'\b[^}]*\}', importer_bytes
+    ):
+        return orig_name
+    raise _AnchorError(f'{label}: could not resolve binding for {orig_name!r}')
+
+
 # ---------------------------------------------------------------------------
 # Per-file dynamic offset & binding resolvers
 # ---------------------------------------------------------------------------
@@ -227,103 +309,202 @@ def _resolve_acp_agent(data: bytes) -> list[ResolvedEdit]:
     edits: list[ResolvedEdit] = []
 
     m_batch_perm = _unique_match(
-        rb'if\(tools\.signal\.aborted\|\|current\?\.status!=="awaiting_approval"\|\|current\.confirmationDetails!==details\)\{return\}',
+        rb'if\((?P<tools>' + IDENT + rb')\.signal\.aborted\|\|(?P<cur>' + IDENT + rb')\?\.status!=="awaiting_approval"\|\|'
+        rb'(?P=cur)\.confirmationDetails!==(?P<det>' + IDENT + rb')\)(?:\{return\}|return;)',
         data,
         'acpAgent:batch_unified_perm',
     )
+    b_tools = m_batch_perm.group('tools').decode('ascii')
+    b_det = m_batch_perm.group('det').decode('ascii')
+
+    b_pre = data[max(0, m_batch_perm.start() - 5000):m_batch_perm.start()]
+    m_b_hdr = _unique_match(
+        rb'(?P<cancel>' + IDENT + rb')=' + IDENT + rb'\(\(' + IDENT + rb',' + IDENT + rb',' + IDENT + rb',' + IDENT
+        + rb'\)=>[\s\S]{0,160}?\.onConfirm\("cancel",[\s\S]{0,120}?,"cancel"\)[;,](?:const\s*|let\s*)?'
+        + IDENT + rb'=' + IDENT + rb'\(async\((?P<call>' + IDENT + rb'),(?P<state>' + IDENT + rb')\)=>\{'
+        rb'(?:const|let)\s+' + b_det.encode('ascii') + rb'=(?P=call)\.confirmationDetails[;,](?:const\s*|let\s*)?'
+        rb'\{request(?::(?P<req>' + IDENT + rb'))?,tool',
+        b_pre,
+        'acpAgent:batch_header',
+    )
+    b_cancel = m_b_hdr.group('cancel').decode('ascii')
+    b_state = m_b_hdr.group('state').decode('ascii')
+    b_req = m_b_hdr.group('req').decode('ascii') if m_b_hdr.group('req') else 'request'
+
+    m_b_cfg = _unique_match(
+        rb'(?:const|let)\s*\{config(?::(?P<cfg>' + IDENT + rb'))?\}=(?P<host>' + IDENT + rb')\.ctx\b',
+        b_pre,
+        'acpAgent:batch_config',
+    )
+    b_cfg = m_b_cfg.group('cfg').decode('ascii') if m_b_cfg.group('cfg') else 'config'
+    b_host = m_b_cfg.group('host').decode('ascii')
+
     edits.append(
         ResolvedEdit(
             'batch_unified_perm',
             'core',
             m_batch_perm.end(),
             0,
-            'const qtcPerm=qtcEvalUnifiedPerm(config,request.name,request.args,details);'
-            'if(qtcPerm){if(qtcPerm.allow){await details.onConfirm("proceed_once");return}'
-            'await cancel(state,details,qtcPerm.message);return}',
+            f'const qtcPerm=qtcEvalUnifiedPerm({b_cfg},{b_req}.name,{b_req}.args,{b_det});'
+            f'if(qtcPerm){{if(qtcPerm.allow){{await {b_det}.onConfirm("proceed_once");return}}'
+            f'await {b_cancel}({b_state},{b_det},qtcPerm.message);return}}',
         )
     )
 
-    # The host response is block-local. Carry it past the elicitation branch
-    # so a rejection cannot throw a ReferenceError and abort the whole batch.
+    b_after_end = min(len(data), m_batch_perm.end() + 4500)
+    m_b_exit = _unique_match(
+        rb'(?P<exit>' + IDENT + rb')=' + b_req.encode('ascii') + rb'\.name===' + IDENT + rb'\.EXIT_PLAN_MODE',
+        data,
+        'acpAgent:batch_is_exit',
+        start=m_batch_perm.end(),
+        end=b_after_end,
+    )
+    b_exit = m_b_exit.group('exit').decode('ascii')
+
+    m_b_off = _unique_match(
+        rb'(?P<off>' + IDENT + rb')=' + IDENT + rb'\.map\(' + IDENT + rb'=>\(\{\.\.\.' + IDENT + rb'\}\)\)',
+        data,
+        'acpAgent:batch_offered_options',
+        start=m_batch_perm.end(),
+        end=b_after_end,
+    )
+    b_off = m_b_off.group('off').decode('ascii')
+
+    # Carry the host permission response past the elicitation branch in a dedicated variable
+    # without touching comma-chained `let` declarations.
     batch_scope = _unique_match(
-        rb'let responseMeta\d*;(?=try\{const elicitationResult=details\.type)',
+        rb';(?=try\{(?:const|let) ' + IDENT + rb'=' + b_det.encode('ascii') + rb'\.type==="ask_user_question")',
         data,
         'acpAgent:batch_scope',
+        start=m_batch_perm.end(),
+        end=b_after_end,
     )
     batch_output = _unique_match(
-        rb'const output=await host\.requestPermission\(params,tools\.signal\);',
+        rb'(?:const|let) ' + IDENT + rb'=(?=await ' + b_host.encode('ascii') + rb'\.requestPermission\('
+        + IDENT + rb',' + b_tools.encode('ascii') + rb'\.signal\))',
         data,
         'acpAgent:batch_output',
+        start=batch_scope.end(),
+        end=b_after_end,
     )
-    edits.append(ResolvedEdit('batch_scope', 'core', batch_scope.end(), 0, 'let output;'))
-    edits.append(ResolvedEdit('batch_output', 'core', batch_output.start(), len(b'const '), ''))
+    edits.append(ResolvedEdit('batch_scope', 'core', batch_scope.end(), 0, 'let qtcOut;'))
+    edits.append(ResolvedEdit('batch_output', 'core', batch_output.end(), 0, 'qtcOut='))
 
     m0 = _unique_match(
-        rb'if\(details\.type==="ask_user_question"&&cancelReason!=="timeout"&&cancelReason!=="session_closed"\)\{questionDeclined=true\}'
-        rb'(?=stopBatch\(\);await cancel\(state,details,)',
+        rb'(?:const|let) (?P<cr>' + IDENT + rb')=' + IDENT + rb'\?\.\[(?P<ck>' + IDENT + rb')\];'
+        rb'[\s\S]{0,280}?' + b_det.encode('ascii') + rb'\.type==="ask_user_question"&&(?P=cr)!=="timeout"&&(?P=cr)!=="session_closed"'
+        rb'(?:\)\{' + IDENT + rb'=true\}|&&\(' + IDENT + rb'=!0\))(?P<sep>,?)'
+        rb'(?=' + IDENT + rb'\(\)[;,]\s*await ' + b_cancel.encode('ascii') + rb'\(' + b_state.encode('ascii') + rb','
+        + b_det.encode('ascii') + rb',)',
         data,
         'acpAgent:batch_refusal',
+        start=batch_output.end(),
+        end=b_after_end,
     )
+    cancel_reason_key = m0.group('ck').decode('ascii')
+    sep_prefix = ';' if m0.group('sep') == b',' else ''
     edits.append(
         ResolvedEdit(
             'batch_refusal',
             'core',
-            m0.end(),
-            0,
-            'if(!isExitPlanMode&&qtcExplicitRefusal(output,offeredOptions,details)){\n'
-            '   await cancel(state,details,qtcRefusedAction(request.name));return\n'
-            '  }\n  ',
+            m0.start('sep'),
+            m0.end('sep') - m0.start('sep'),
+            f'{sep_prefix}if(!{b_exit}&&qtcExplicitRefusal(qtcOut,{b_off},{b_det})){{\n'
+            f'   await {b_cancel}({b_state},{b_det},qtcRefusedAction({b_req}.name));return\n'
+            f'  }}\n  ',
         )
     )
 
     m_single_perm = _unique_match(
-        rb',"stopAfterPermissionCancel"\);let output;let outcome;(?:let answers;)?(?=try\{const elicitation=await maybeAskUserViaElicitation\()',
+        rb'(?P<pe>' + IDENT + rb')\(new Error\([^)]*`Tool "\$\{(?P<tool>' + IDENT + rb')\}" was canceled by the user\.`'
+        rb'[\s\S]{0,360}?,"stopAfterPermissionCancel"\)[;,](?:let )?(?P<out>' + IDENT + rb')[;,](?:let )?(?P<oc>' + IDENT
+        + rb')(?:[;,](?:let )?' + IDENT + rb'){0,3};'
+        rb'(?=try\{(?:const|let) ' + IDENT + rb'=await ' + IDENT + rb'\(\{ctx:this,toolCallId:' + IDENT
+        + rb',details:(?P<det>' + IDENT + rb'),)',
         data,
         'acpAgent:single_unified_perm',
     )
+    s_pe = m_single_perm.group('pe').decode('ascii')
+    s_tool = m_single_perm.group('tool').decode('ascii')
+    s_out = m_single_perm.group('out').decode('ascii')
+    s_oc = m_single_perm.group('oc').decode('ascii')
+    s_det = m_single_perm.group('det').decode('ascii')
+
+    s_pre_near = data[max(0, m_single_perm.start() - 2500):m_single_perm.start()]
+    m_s_args = _unique_match(
+        rb'rawInput:(?P<args>' + IDENT + rb'),_meta:\{toolName(?::' + s_tool.encode('ascii') + rb')?,',
+        s_pre_near,
+        'acpAgent:single_args',
+    )
+    s_args = m_s_args.group('args').decode('ascii')
+
+    m_s_off = _unique_match(
+        rb'(?P<off>' + IDENT + rb')=' + IDENT + rb'\.map\(' + IDENT + rb'=>\(\{\.\.\.' + IDENT + rb'\}\)\)',
+        s_pre_near,
+        'acpAgent:single_offered_options',
+    )
+    s_off = m_s_off.group('off').decode('ascii')
+
+    # Find enclosing runTool scope for plan/ask-user booleans
+    s_pre_wide = data[max(0, m_single_perm.start() - 45000):m_single_perm.start()]
+    m_run_starts = list(re.finditer(rb'async runTool\(', s_pre_wide))
+    s_fn_scope = s_pre_wide[m_run_starts[-1].start():] if m_run_starts else s_pre_wide[-30000:]
+    s_exit = _unique_capture(
+        rb'(?P<v>' + IDENT + rb')=' + IDENT + rb'\.name===' + IDENT + rb'\.EXIT_PLAN_MODE',
+        s_fn_scope,
+        'v',
+        'acpAgent:single_is_exit',
+    )
+    s_enter = _unique_capture(
+        rb'(?P<v>' + IDENT + rb')=' + IDENT + rb'\.name===' + IDENT + rb'\.ENTER_PLAN_MODE',
+        s_fn_scope,
+        'v',
+        'acpAgent:single_is_enter',
+    )
+    s_ask = _unique_capture(
+        rb'(?P<v>' + IDENT + rb')=' + IDENT + rb'===' + IDENT + rb'\.ASK_USER_QUESTION',
+        s_fn_scope,
+        'v',
+        'acpAgent:single_is_ask',
+    )
+
     edits.append(
         ResolvedEdit(
             'single_unified_perm',
             'core',
             m_single_perm.end(),
             0,
-            'const qtcPerm=qtcEvalUnifiedPerm(this.config,toolName,args,confirmationDetails);'
-            'if(qtcPerm){if(qtcPerm.allow){outcome="proceed_once";output={};}else{'
-            'try{await confirmationDetails.onConfirm("cancel",{cancelMessage:qtcPerm.message})}catch{}'
-            'return earlyErrorResponse(new Error(qtcPerm.message),toolName,'
-            '{status:"cancelled",executionStatus:"not_started",stopAfterPermissionCancel:false})}}else ',
+            f'const qtcPerm=qtcEvalUnifiedPerm(this.config,{s_tool},{s_args},{s_det});'
+            f'if(qtcPerm){{if(qtcPerm.allow){{{s_oc}="proceed_once";{s_out}={{}};}}else{{'
+            f'try{{await {s_det}.onConfirm("cancel",{{cancelMessage:qtcPerm.message}})}}catch{{}}'
+            f'return {s_pe}(new Error(qtcPerm.message),{s_tool},'
+            f'{{status:"cancelled",executionStatus:"not_started",stopAfterPermissionCancel:false}})}}}}else ',
         )
     )
 
     m1 = _unique_match(
-        rb'case"cancel":\{(?=const cancelReason\d*=output\._meta\?\.\[DAEMON_PERMISSION_CANCEL_REASON_META_KEY\])',
+        rb'case"cancel":\{(?=(?:const|let) ' + IDENT + rb'=' + s_out.encode('ascii')
+        + rb'\._meta\?\.\[(?P<ck>' + IDENT + rb')\])',
         data,
         'acpAgent:single_refusal',
+        start=m_single_perm.end(),
+        end=min(len(data), m_single_perm.end() + 9000),
     )
-    # Verify required local identifiers exist in the surrounding function scope
-    scope = data[max(0, m1.start() - 12000):min(len(data), m1.end() + 4000)]
-    for sym in (
-        b'isExitPlanModeTool',
-        b'isEnterPlanModeTool',
-        b'isAskUserQuestionTool',
-        b'offeredPermissionOptions',
-        b'confirmationDetails',
-        b'earlyErrorResponse',
-        b'toolName',
-    ):
-        if sym not in scope:
-            raise _AnchorError(f'acpAgent:single_refusal missing expected local symbol {sym.decode("ascii")}')
+    if m1.group('ck').decode('ascii') != cancel_reason_key:
+        raise _AnchorError(
+            f'acpAgent:cancel_reason_key mismatch ({cancel_reason_key} vs {m1.group("ck").decode("ascii")})'
+        )
     edits.append(
         ResolvedEdit(
             'single_refusal',
             'core',
             m1.end(),
             0,
-            '\n  if(!isExitPlanModeTool&&!isEnterPlanModeTool&&!isAskUserQuestionTool&&'
-            'qtcExplicitRefusal(output,offeredPermissionOptions,confirmationDetails)){\n'
-            '   return earlyErrorResponse(new Error(qtcRefusedAction(toolName)),toolName,'
-            '{status:"cancelled",executionStatus:"not_started",stopAfterPermissionCancel:false});\n'
-            '  }\n  ',
+            f'\n  if(!{s_exit}&&!{s_enter}&&!{s_ask}&&'
+            f'qtcExplicitRefusal({s_out},{s_off},{s_det})){{\n'
+            f'   return {s_pe}(new Error(qtcRefusedAction({s_tool})),{s_tool},'
+            f'{{status:"cancelled",executionStatus:"not_started",stopAfterPermissionCancel:false}});\n'
+            f'  }}\n  ',
         )
     )
 
@@ -431,7 +612,7 @@ def _resolve_acp_agent(data: bytes) -> list[ResolvedEdit]:
             '}\n'
             'function qtcExplicitRefusal(output,options,details){\n'
             ' return output?.outcome?.outcome==="selected"&&output.outcome.optionId==="cancel"&&\n'
-            ' !output._meta?.[DAEMON_PERMISSION_CANCEL_REASON_META_KEY]&&\n'
+            f' !output._meta?.[{cancel_reason_key}]&&\n'
             ' !["ask_user_question","exit_plan_mode","enter_plan_mode","plan"].includes(details?.type)&&\n'
             ' options.some(o=>o.optionId==="cancel"&&o.kind==="reject_once");\n'
             '}\n',
@@ -492,7 +673,9 @@ def _resolve_chunk_hooks_supervisor(data: bytes, warnings: list[str]) -> list[Re
         raise _AnchorError(f'chunk-hooks:spawn_detached_helper: expected 1 match, found {len(m1_hits)}')
 
     # 3) Parent-independent supervisor spawn
-    m2_hits = list(re.finditer(rb'stdio:\["ignore","ignore","ignore","pipe"\],shell:false,detached:true\}\);', data))
+    m2_hits = list(
+        re.finditer(rb'stdio:\["ignore","ignore","ignore","pipe"\],shell:(?:false|!1),detached:(?:true|!0)\}\);', data)
+    )
     if len(m2_hits) == 1:
         m = m2_hits[0]
         edits.append(
@@ -504,7 +687,10 @@ def _resolve_chunk_hooks_supervisor(data: bytes, warnings: list[str]) -> list[Re
                 'stdio:["ignore","ignore","ignore","pipe"],shell:false,detached:true,windowsHide:true});',
             )
         )
-    elif re.search(rb'stdio:\["ignore","ignore","ignore","pipe"\],shell:false,detached:true,windowsHide:true\}\);', data):
+    elif re.search(
+        rb'stdio:\["ignore","ignore","ignore","pipe"\],shell:(?:false|!1),detached:(?:true|!0),windowsHide:(?:true|!0)\}\);',
+        data,
+    ):
         warnings.append('chunk-hooks:spawn_supervisor already sets windowsHide: true upstream; skipped.')
     else:
         raise _AnchorError(f'chunk-hooks:spawn_supervisor: expected 1 match, found {len(m2_hits)}')
@@ -519,19 +705,33 @@ def _resolve_chunk_hooks(data: bytes, warnings: list[str]) -> list[ResolvedEdit]
 
 
 def _resolve_chunk_attachments(data: bytes) -> list[ResolvedEdit]:
+    # Resolve options parameter name from runNonInteractive(config, settings, input, promptId, options={})
+    m_rn_name = re.search(IDENT + rb'\((?P<fn>' + IDENT + rb'),"runNonInteractive"\)', data)
+    fn_pat = re.escape(m_rn_name.group('fn')) if m_rn_name else rb'runNonInteractive'
+    m_sig = _unique_match(
+        rb'async function ' + fn_pat + rb'\(' + IDENT + rb',' + IDENT + rb',' + IDENT + rb',' + IDENT
+        + rb',(?P<opt>' + IDENT + rb')=\{\}\)\{',
+        data,
+        'chunk-attachments:run_non_interactive_sig',
+    )
+    opt_var = m_sig.group('opt').decode('ascii')
+
     m0 = _unique_match(
-        rb'let initialParts=normalizePartList\(preparedReferences\?\.parts\?\?initialPartList\);',
+        rb'await ' + IDENT + rb'\.prepare\((?P<init>' + IDENT + rb')\)[;,](?:let |const )?'
+        + IDENT + rb'=(?P<call>' + IDENT + rb'\(' + IDENT + rb'\?\.parts\?\?(?P=init)\))'
+        rb'(?=[;,][\s\S]{0,160}?emitVisionNotice)',
         data,
         'chunk-attachments:qtc_parts',
     )
+    call_src = m0.group('call').decode('ascii')
     return [
         ResolvedEdit(
             'qtc_parts',
             'temp',
-            m0.end(),
-            0,
-            'if(process.env.QWEN_TEMP_ATTACHMENTS==="native-v1"&&Array.isArray(options.qtcParts))'
-            '{initialParts=[...options.qtcParts,...initialParts]}',
+            m0.start('call'),
+            m0.end('call') - m0.start('call'),
+            f'((qtcBase)=>process.env.QWEN_TEMP_ATTACHMENTS==="native-v1"&&Array.isArray({opt_var}.qtcParts)'
+            f'?[...{opt_var}.qtcParts,...qtcBase]:qtcBase)({call_src})',
         )
     ]
 
@@ -558,41 +758,133 @@ def _resolve_web_fetch(data: bytes) -> list[ResolvedEdit]:
 
 
 def _resolve_turn_alert(data: bytes) -> list[ResolvedEdit]:
-    anchor = _unique_match(rb'const published=entry\.events\.publish\(\{type:"turn_complete",\.\.\.promptId\?\{promptId\}:\{\},data:\{sessionId,stopReason:promptResult\.stopReason', data, 'foreground turn')
-    return [ResolvedEdit('turn_import', 'alerts', len(data), 0, '\nimport {createHash as veilHash} from "node:crypto";\n'),
-            ResolvedEdit('turn_notice', 'alerts', anchor.start(), 0,
-        'if(!promptCancelled&&(promptResult.stopReason??"end_turn")==="end_turn"&&'
-        'process.platform==="win32"&&process.env.BASALT_DESKTOP_DUAL_REVIEW==="1"){'
-        'void import("node:child_process").then(({spawn})=>{'
-        'const child=spawn("VEIL_PYTHON",["-I","-B","-X","utf8","-x","VEIL_REVIEW","popup","complete",'
-        'veilHash("sha256").update(String(sessionId)).digest("hex").slice(0,24)],{windowsHide:true,stdio:"ignore"});'
-        'child.on("error",()=>{});child.unref()}).catch(()=>{})}')]
+    # Support both unminified `const published=entry.events.publish(...)` (0.30.9-0.33.1)
+    # and keepNames-minified `broadcastTurnComplete` (0.31.1+ / 0.35.0+).
+    m_btc_name = re.search(IDENT + rb'\((?P<fn>' + IDENT + rb'),"broadcastTurnComplete"\)', data)
+    if m_btc_name:
+        fn_b = re.escape(m_btc_name.group('fn'))
+        m_fn = _unique_match(
+            rb'function ' + fn_b + rb'\((?P<entry>' + IDENT + rb'),(?P<sid>' + IDENT + rb'),(?P<res>' + IDENT
+            + rb'),(?P<pid>' + IDENT + rb'),(?P<orig>' + IDENT + rb'),(?P<mut>' + IDENT + rb')\)\{try\{',
+            data,
+            'turn-alert:broadcast_fn',
+            end=m_btc_name.start(),
+        )
+        entry_v = m_fn.group('entry').decode('ascii')
+        sid_v = m_fn.group('sid').decode('ascii')
+        res_v = m_fn.group('res').decode('ascii')
+        m_canc = _unique_match(
+            rb'(?P<canc>' + IDENT + rb')=' + res_v.encode('ascii') + rb'\.stopReason==="cancelled"&&',
+            data,
+            'turn-alert:cancelled_var',
+            start=m_fn.end(),
+            end=m_btc_name.start(),
+        )
+        canc_v = m_canc.group('canc').decode('ascii')
+        m_pub = _unique_match(
+            IDENT + rb'=' + entry_v.encode('ascii') + rb'\.events\.publish\(\{type:"turn_complete",'
+            rb'[\s\S]{0,600}?\}\);',
+            data,
+            'turn-alert:publish_stmt',
+            start=m_canc.end(),
+            end=m_btc_name.start(),
+        )
+        insert_pos = m_pub.end()
+    else:
+        anchor = _unique_match(
+            rb'const published=entry\.events\.publish\(\{type:"turn_complete",\.\.\.promptId\?\{promptId\}:\{\},'
+            rb'data:\{sessionId,stopReason:promptResult\.stopReason',
+            data,
+            'foreground turn',
+        )
+        canc_v = 'promptCancelled'
+        res_v = 'promptResult'
+        sid_v = 'sessionId'
+        insert_pos = anchor.start()
+
+    return [
+        ResolvedEdit('turn_import', 'alerts', len(data), 0, '\nimport {createHash as veilHash} from "node:crypto";\n'),
+        ResolvedEdit(
+            'turn_notice',
+            'alerts',
+            insert_pos,
+            0,
+            f'if(!{canc_v}&&({res_v}.stopReason??"end_turn")==="end_turn"&&'
+            f'process.platform==="win32"&&process.env.BASALT_DESKTOP_DUAL_REVIEW==="1"){{'
+            f'void import("node:child_process").then(({{spawn}})=>{{'
+            f'const child=spawn("VEIL_PYTHON",["-I","-B","-X","utf8","-x","VEIL_REVIEW","popup","complete",'
+            f'veilHash("sha256").update(String({sid_v})).digest("hex").slice(0,24)],{{windowsHide:true,stdio:"ignore"}});'
+            f'child.on("error",()=>{{}});child.unref()}}).catch(()=>{{}})}}',
+        ),
+    ]
 
 
 def _resolve_chunk_permissions(data: bytes) -> list[ResolvedEdit]:
     m0 = _unique_match(
-        rb'const resolution=await this\.mediator\.request\(record,this\.permissionTimeoutMs\);',
+        rb'(?P<expr>await this\.mediator\.request\((?P<rec>' + IDENT + rb'),this\.permissionTimeoutMs\))',
         data,
         'chunk-permissions:dual_review_hook',
     )
-    scope = data[max(0, m0.start() - 6000):m0.start()]
-    for sym in (b'appClientId', b'backgroundWorkflowApproval', b'backgroundTurn', b'goalTurnId', b'entry', b'params', b'options'):
-        if sym not in scope:
-            raise _AnchorError(f'chunk-permissions:dual_review_hook missing expected local symbol {sym.decode("ascii")}')
+    rec_v = m0.group('rec').decode('ascii')
+    pre_start = max(0, m0.start() - 6000)
+    m_sig = _unique_match(
+        rb'async requestPermission\((?P<params>' + IDENT + rb')\)\{(?:const|let) (?P<entry>' + IDENT
+        + rb')=this\.resolveEntry\((?P=params)\.sessionId\)',
+        data,
+        'chunk-permissions:req_sig',
+        start=pre_start,
+        end=m0.start(),
+    )
+    params_v = m_sig.group('params').decode('ascii')
+    entry_v = m_sig.group('entry').decode('ascii')
+    scope = data[m_sig.start():m0.start()]
+
+    app_client_v = _unique_capture(
+        rb'(?P<v>' + IDENT + rb')=(?P<id>' + IDENT + rb')\?' + entry_v.encode('ascii')
+        + rb'\.mcpAppCalls\?\.get\((?P=id)\)\?\.clientId:void 0',
+        scope,
+        'v',
+        'chunk-permissions:appClientId',
+    )
+    bg_workflow_v = _unique_capture(
+        rb'(?P<v>' + IDENT + rb')=!' + app_client_v.encode('ascii') + rb'&&' + params_v.encode('ascii')
+        + rb'\.toolCall\?\._meta\?\.(?:workflowApproval|\["workflowApproval"\])===(?:true|!0)',
+        scope,
+        'v',
+        'chunk-permissions:backgroundWorkflowApproval',
+    )
+    m_goal = _unique_match(
+        rb'(?P<goal>' + IDENT + rb')=(?P<uses>' + IDENT + rb')\?' + params_v.encode('ascii')
+        + rb'\._meta\?\.(?:goalTurnId|\["goalTurnId"\]):void 0',
+        scope,
+        'chunk-permissions:goalTurnId',
+    )
+    goal_v = m_goal.group('goal').decode('ascii')
+    uses_v = m_goal.group('uses').decode('ascii')
+    bg_turn_v = _unique_capture(
+        rb'(?P<v>' + IDENT + rb')=' + uses_v.encode('ascii') + rb'&&!' + goal_v.encode('ascii') + rb'\?',
+        scope,
+        'v',
+        'chunk-permissions:backgroundTurn',
+    )
+    m_pub = _unique_match(
+        rb'type:"permission_request"[\s\S]{0,220}?toolCall:' + params_v.encode('ascii')
+        + rb'\.toolCall,options(?::(?P<opt>' + IDENT + rb'))?\}',
+        scope,
+        'chunk-permissions:options',
+    )
+    options_v = m_pub.group('opt').decode('ascii') if m_pub.group('opt') else 'options'
+
     return [
         ResolvedEdit(
             'dual_review_hook',
             'alerts',
-            m0.start(),
-            m0.end() - m0.start(),
-            'const waiting=this.mediator.request(record,this.permissionTimeoutMs);\n'
-            'let stopPopup,resolution;\n'
-            'try{\n'
-            ' if(!appClientId&&!backgroundWorkflowApproval&&!backgroundTurn&&!goalTurnId) {\n'
-            '  try{stopPopup=qLocalPendingPopup(this.mediator,record,entry,params.toolCall,options)}catch{}\n'
-            ' }\n'
-            ' resolution=await waiting;\n'
-            '}finally{stopPopup?.()}',
+            m0.start('expr'),
+            m0.end('expr') - m0.start('expr'),
+            f'await (async()=>{{const waiting=this.mediator.request({rec_v},this.permissionTimeoutMs);'
+            f'let stopPopup;try{{if(!{app_client_v}&&!{bg_workflow_v}&&!{bg_turn_v}&&!{goal_v}){{'
+            f'try{{stopPopup=qLocalPendingPopup(this.mediator,{rec_v},{entry_v},{params_v}.toolCall,{options_v})}}catch{{}}}}'
+            f'return await waiting}}finally{{stopPopup?.()}}}})()',
         ),
         ResolvedEdit(
             'dual_review_helper',
@@ -637,22 +929,102 @@ def _resolve_chunk_permissions(data: bytes) -> list[ResolvedEdit]:
     ]
 
 
-def _resolve_server(data: bytes) -> list[ResolvedEdit]:
+def _resolve_server(data: bytes, chunks: dict[str, bytes]) -> list[ResolvedEdit]:
     m0 = _unique_match(
-        rb'parseJson=(?P<exp>' + IDENT + rb')\.default\.json\(\{limit:"[^"]+"\}\);'
-        rb'app\.use\(\(req,res,next\)=>\{if\(req\.method==="POST"&&'
-        rb'/\^[^\n]{0,120}?attachment-uploads[^\n]{0,80}?\.test\(req\.path\)\)'
-        rb'\{next\(\);return\}(?=parseJson\(req,res,next\)\}\);)',
+        rb'(?P<pj>' + IDENT + rb')=(?P<exp>' + IDENT + rb')\.default\.json\(\{limit:"[^"]+"\}\);'
+        rb'(?P<app>' + IDENT + rb')\.use\(\((?P<req>' + IDENT + rb'),(?P<res>' + IDENT + rb'),(?P<next>' + IDENT
+        + rb')\)=>\{if\((?P=req)\.method==="POST"&&'
+        rb'/\^[^\n]{0,120}?attachment-uploads[^\n]{0,80}?\.test\((?P=req)\.path\)\)'
+        rb'\{(?P=next)\(\);return\}(?=(?P=pj)\((?P=req),(?P=res),(?P=next)\)\}\))',
         data,
         'server:temp_json_limit',
     )
     exp_var = m0.group('exp').decode('ascii')
+    req_var = m0.group('req').decode('ascii')
+    res_var = m0.group('res').decode('ascii')
+    next_var = m0.group('next').decode('ascii')
 
-    m1 = _unique_match(
-        rb'appDrainComplete=true\}\);(?=return app\}__name\(createServeApp,"createServeApp"\))',
+    m_fn_name = _unique_match(
+        IDENT + rb'\((?P<fn>' + IDENT + rb'),"createServeApp"\)',
         data,
+        'server:create_serve_app_name',
+    )
+    fn_name = m_fn_name.group('fn').decode('ascii')
+    m_fn_sig = _unique_match(
+        rb'function ' + fn_name.encode('ascii') + rb'\((?P<opts>' + IDENT + rb'),',
+        data,
+        'server:create_serve_app_sig',
+        end=m_fn_name.start(),
+    )
+    opts_var = m_fn_sig.group('opts').decode('ascii')
+    fn_body = data[m_fn_sig.start():m_fn_name.start()]
+
+    m_end = _unique_match(
+        IDENT + rb'=(?:true|!0)\}\)(?P<sep>,|;return )(?P<app>' + IDENT + rb')\}$',
+        fn_body,
         'server:veil_server_inject',
     )
+    app_var = m_end.group('app').decode('ascii')
+    is_comma_ret = m_end.group('sep') == b','
+
+    if fn_name == 'createServeApp' and not is_comma_ret:
+        # Unminified 0.30.9-0.33.1 path: keep identical injection point and bindings
+        inject_offset = m_fn_sig.start() + m_end.start('sep') + 1
+        inject_text = '\n/*VEIL_SERVER*/\n'
+    else:
+        cmg_var = _resolve_import_binding(chunks, data, 'createMutationGate', 'server:createMutationGate')
+        m_mut = _unique_match(
+            rb'(?:const|let) (?P<mut>' + IDENT + rb')=' + cmg_var.encode('ascii')
+            + rb'\(\{tokenConfigured:' + IDENT + rb',requireAuth:' + opts_var.encode('ascii')
+            + rb'\.requireAuth===(?:true|!0),trustedLoopbackMode:(?P<tlm>' + IDENT + rb')\}\)',
+            fn_body,
+            'server:mutate_and_tlm',
+        )
+        mut_var = m_mut.group('mut').decode('ascii')
+        tlm_var = m_mut.group('tlm').decode('ascii')
+
+        wsfa_var = _unique_capture(
+            rb'(?P<v>' + IDENT + rb')=' + opts_var.encode('ascii') + rb'\.allowOrigins&&'
+            + opts_var.encode('ascii') + rb'\.allowOrigins\.length>0\?\[\.\.\.' + IDENT + rb'\('
+            + opts_var.encode('ascii') + rb'\.allowOrigins\)\.origins\]\.filter\([\s\S]{0,160}?"chrome-extension://"[\s\S]{0,80}?"moz-extension://"\)\):\[\]',
+            fn_body,
+            'v',
+            'server:webShellFrameAncestors',
+        )
+        wr_var = _unique_capture(
+            rb'(?P<v>' + IDENT + rb')=' + IDENT + rb'\?\?' + IDENT
+            + rb'\(\{workspaceId:' + IDENT + rb'\(' + IDENT + rb'\),workspaceCwd:' + IDENT
+            + rb',sessionRuntimeBaseDir:' + IDENT + rb'\.getRuntimeBaseDir\(\),primary:(?:true|!0),',
+            fn_body,
+            'v',
+            'server:workspaceRegistry',
+        )
+        pbw_var = _unique_capture(
+            rb'(?P<prim>' + IDENT + rb')=' + IDENT + rb'\(\(\)=>' + wr_var.encode('ascii')
+            + rb'\.primary\)[\s\S]{0,400}?(?P<v>' + IDENT + rb')=(?P=prim)\.workspaceCwd\b',
+            fn_body,
+            'v',
+            'server:primaryBoundWorkspace',
+        )
+        storage_var = _resolve_import_binding(chunks, data, 'Storage', 'server:Storage')
+        is_lb_bind = _resolve_import_binding(chunks, data, 'isLoopbackBind', 'server:isLoopbackBind')
+        is_lb_addr = _resolve_import_binding(chunks, data, 'isLoopbackAddress', 'server:isLoopbackAddress')
+        listener_id = _resolve_import_binding(chunks, data, 'listenerIdentityOf', 'server:listenerIdentityOf')
+        has_op_auth = _resolve_import_binding(chunks, data, 'requestHasOperatorAuthority', 'server:requestHasOperatorAuthority')
+
+        iife = (
+            '((app,opts,mutate,trustedLoopbackMode,webShellFrameAncestors,primaryBoundWorkspace,'
+            'workspaceRegistry,Storage,isLoopbackBind,isLoopbackAddress,listenerIdentityOf,'
+            'requestHasOperatorAuthority)=>{\n/*VEIL_SERVER*/\n})('
+            f'{app_var},{opts_var},{mut_var},{tlm_var},{wsfa_var},{pbw_var},'
+            f'{wr_var},{storage_var},{is_lb_bind},{is_lb_addr},{listener_id},{has_op_auth})'
+        )
+        if is_comma_ret:
+            inject_offset = m_fn_sig.start() + m_end.end('sep')
+            inject_text = f'{iife},'
+        else:
+            inject_offset = m_fn_sig.start() + m_end.start('sep') + 1
+            inject_text = f'\n{iife};\n'
 
     return [
         ResolvedEdit(
@@ -660,10 +1032,10 @@ def _resolve_server(data: bytes) -> list[ResolvedEdit]:
             'core',
             m0.end(),
             0,
-            f'if(req.method==="POST"&&req.path==="/local-temporary-chat")'
-            f'return {exp_var}.default.json({{limit:"72mb"}})(req,res,next);',
+            f'if({req_var}.method==="POST"&&{req_var}.path==="/local-temporary-chat")'
+            f'return {exp_var}.default.json({{limit:"72mb"}})({req_var},{res_var},{next_var});',
         ),
-        ResolvedEdit('veil_server_inject', 'core', m1.end(), 0, '\n/*VEIL_SERVER*/\n'),
+        ResolvedEdit('veil_server_inject', 'core', inject_offset, 0, inject_text),
         ResolvedEdit(
             'refusal_helper',
             'core',
@@ -680,46 +1052,69 @@ def _resolve_server(data: bytes) -> list[ResolvedEdit]:
 
 
 def _resolve_session(data: bytes) -> list[ResolvedEdit]:
+    m_hdr = _unique_match(
+        rb'async handleOutgoingPermissionRequest\((?P<tc>' + IDENT + rb'),(?P<sig>' + IDENT + rb')\)\{'
+        rb'(?:const|let) (?P<reqUI>' + IDENT + rb')=(?P=tc)\.invocation\?\.requiresUserInteraction\?\.\(\)===(?:true|!0)',
+        data,
+        'session:outgoing_perm_header',
+    )
+    tc_v = m_hdr.group('tc').decode('ascii')
+    sig_v = m_hdr.group('sig').decode('ascii')
+    req_ui_v = m_hdr.group('reqUI').decode('ascii')
+
     m0 = _unique_match(
-        rb'const permissionSuggestions=this\.buildPermissionSuggestions\(toolCall\.confirmationDetails\);'
-        rb'(?=const response=await this\.sendControlRequest\(\{subtype:"can_use_tool",)',
+        rb'(?P<decl>(?:const|let) (?P<ps>' + IDENT + rb')=this\.buildPermissionSuggestions\('
+        + tc_v.encode('ascii') + rb'\.confirmationDetails\))[;,](?:const |let )?' + IDENT
+        + rb'=await this\.sendControlRequest\(\{subtype:"can_use_tool",',
         data,
         'session:qtc_rules_init',
+        start=m_hdr.end(),
+        end=min(len(data), m_hdr.end() + 1200),
     )
+    ps_v = m0.group('ps').decode('ascii')
+
     m1 = _unique_match(
-        rb'permission_suggestions:permissionSuggestions,(?=blocked_path:null\})',
+        rb'permission_suggestions:' + ps_v.encode('ascii') + rb',(?=blocked_path:null\})',
         data,
         'session:qtc_rules_send',
         start=m0.end(),
-        end=min(len(data), m0.end() + 800),
+        end=min(len(data), m0.end() + 600),
     )
     m2 = _unique_match(
-        rb'(?:await toolCall\.confirmationDetails\.onConfirm\("proceed_once"\);return\}|if\(behavior==="allow"\)\{)'
-        rb'(?=const confirmationPayload=this\.buildAllowConfirmationPayload\(toolCall\.request\.name,(?:toolCall\.request\.args,)?payload\["updatedInput"\]\))',
+        rb'(?:await ' + tc_v.encode('ascii') + rb'\.confirmationDetails\.onConfirm\("proceed_once"\);return\}|'
+        rb'if\((?:' + IDENT + rb'|String\((?P<pay1>' + IDENT + rb')\.behavior\|\|""\)\.toLowerCase\(\))==="allow"\)\{)'
+        rb'(?=(?:const|let) ' + IDENT + rb'=this\.buildAllowConfirmationPayload\(' + tc_v.encode('ascii')
+        + rb'\.request\.name,(?:' + tc_v.encode('ascii') + rb'\.request\.args,)?(?P<pay>' + IDENT
+        + rb')(?:\["updatedInput"\]|\.updatedInput)\))',
         data,
         'session:qtc_rules_grant',
         start=m1.end(),
         end=min(len(data), m1.end() + 2000),
     )
-    m3 = _unique_match(
-        rb'await runNonInteractive\(this\.config,this\.settings,input,promptId,\{'
-        rb'(?=\.\.\.humanInput\?\{humanInput\}:\{\},)',
+    pay_v = m2.group('pay').decode('ascii')
+
+    m_um = _unique_match(
+        rb'async processUserMessage\((?P<um>' + IDENT + rb')\)\{[\s\S]{0,600}?'
+        rb'await ' + IDENT + rb'\(this\.config,this\.settings,' + IDENT + rb',' + IDENT + rb',\{'
+        rb'(?=\.\.\.' + IDENT + rb'\?\{humanInput(?::' + IDENT + rb')?\}:\{\},)',
         data,
         'session:qtc_parts_forward',
     )
+    um_v = m_um.group('um').decode('ascii')
+
     return [
         ResolvedEdit(
             'qtc_rules_init',
             'temp',
-            m0.end(),
+            m0.start('decl'),
             0,
-            '\nconst qtcD=toolCall.confirmationDetails,qtcPM=process.env.QWEN_TEMP_RULES==="v8"&&'
-            '!requiresUserInteraction&&!qtcD.hideAlwaysAllow&&["exec","info","mcp"].includes(qtcD.type)?'
-            'this.context.config?.getPermissionManager?.():null;\n'
-            'const qtcRules=qtcPM?.addSessionAllowRule&&Array.isArray(qtcD.permissionRules)&&'
-            'qtcD.permissionRules.length&&qtcD.permissionRules.every(x=>typeof x==="string"&&x.trim()&&'
-            '!/[\\r\\n]/.test(x)&&(!/^(run_shell_command|bash|shell)$/i.test(toolCall.request.name)||'
-            '/^Bash\\(.+\\)$/.test(x)))?[...qtcD.permissionRules]:[];\n',
+            f'\nconst qtcD={tc_v}.confirmationDetails,qtcPM=process.env.QWEN_TEMP_RULES==="v8"&&'
+            f'!{req_ui_v}&&!qtcD.hideAlwaysAllow&&["exec","info","mcp"].includes(qtcD.type)?'
+            f'this.context.config?.getPermissionManager?.():null;\n'
+            f'const qtcRules=qtcPM?.addSessionAllowRule&&Array.isArray(qtcD.permissionRules)&&'
+            f'qtcD.permissionRules.length&&qtcD.permissionRules.every(x=>typeof x==="string"&&x.trim()&&'
+            f'!/[\\r\\n]/.test(x)&&(!/^(run_shell_command|bash|shell)$/i.test({tc_v}.request.name)||'
+            f'/^Bash\\(.+\\)$/.test(x)))?[...qtcD.permissionRules]:[];\n',
         ),
         ResolvedEdit('qtc_rules_send', 'temp', m1.end(), 0, '...(qtcRules.length?{qtcRules}:{}),'),
         ResolvedEdit(
@@ -727,15 +1122,15 @@ def _resolve_session(data: bytes) -> list[ResolvedEdit]:
             'temp',
             m2.end(),
             0,
-            'if(payload.qtcGrant===true&&!signal?.aborted)for(const rule of qtcRules)qtcPM.addSessionAllowRule(rule);\n',
+            f'if({pay_v}.qtcGrant===true&&!{sig_v}?.aborted)for(const rule of qtcRules)qtcPM.addSessionAllowRule(rule);\n',
         ),
         ResolvedEdit(
             'qtc_parts_forward',
             'temp',
-            m3.end(),
+            m_um.end(),
             0,
-            '...process.env.QWEN_TEMP_ATTACHMENTS==="native-v1"&&Array.isArray(userMessage.qtcParts)?'
-            '{qtcParts:userMessage.qtcParts}:{},',
+            f'...process.env.QWEN_TEMP_ATTACHMENTS==="native-v1"&&Array.isArray({um_v}.qtcParts)?'
+            f'{{qtcParts:{um_v}.qtcParts}}:{{}},',
         ),
     ]
 
@@ -1073,24 +1468,33 @@ def _resolve_web_shell_js(
         try:
             m_sb = _unique_near(
                 b'.hasStrips',
-                rb'!(?P<wr>' + IDENT + rb')&&!(?P<ao>' + IDENT + rb')&&' + IDENT + rb'\.hasStrips&&\([^)]*\|\|(?P<ut>'
+                rb'!(?P<wr>' + IDENT + rb')&&!(?P<ao>' + IDENT + rb')&&' + IDENT + rb'\.hasStrips(?:&&!?' + IDENT
+                + rb')*&&\([^)]*\|\|(?P<ut>'
                 + IDENT + rb')\)&&' + IDENT + rb'\(\),(?P<ins>)'
                 rb'!(?P=wr)&&\((?P=ao)\|\|' + IDENT + rb'\.has\("newTask"\)[^)]*\)&&(?P<jsx>' + IDENT
                 + rb')\.jsxs\("div",\{className:' + IDENT + rb'\((?P<ot>' + IDENT + rb')\.newTaskNav,'
-                rb'[\s\S]{0,800}?className:(?P=ot)\.newChatButton,type:"button",title:' + IDENT
+                rb'[\s\S]{0,900}?(?:'
+                rb'className:(?P=ot)\.newChatButton,type:"button",title:' + IDENT
                 + rb'\("sidebar\.newTask"\)[\s\S]{0,500}?\(!(?P<col>' + IDENT + rb')\|\|(?P=ut)\)&&'
-                rb'(?P=jsx)\.jsx\("span",\{children:' + IDENT + rb'\("sidebar\.newTask"\)\}\)',
+                rb'(?P=jsx)\.jsx\("span",\{children:' + IDENT + rb'\("sidebar\.newTask"\)\}\)'
+                rb'|'
+                rb'\.has\("newTask"\)\?(?P=jsx)\.jsx\(' + IDENT
+                + rb',\{label:[^,]+,icon:[^,]+,showLabel:(?P<show>(?:' + IDENT + rb'\|\|!' + IDENT + rb'|!' + IDENT + rb'\|\|' + IDENT + rb')),'
+                rb')',
                 data,
                 'web-shell-js:sidebar_temp_btn',
                 before=60,
-                after=1500,
+                after=1700,
             )
             wr_v = m_sb.group('wr').decode('ascii')
             ao_v = m_sb.group('ao').decode('ascii')
             ut_v = m_sb.group('ut').decode('ascii')
             jsx_v = m_sb.group('jsx').decode('ascii')
             ot_v = m_sb.group('ot').decode('ascii')
-            col_v = m_sb.group('col').decode('ascii')
+            if m_sb.group('col'):
+                show_expr = f'!{m_sb.group("col").decode("ascii")}||{ut_v}'
+            else:
+                show_expr = m_sb.group('show').decode('ascii')
             edits.append(
                 ResolvedEdit(
                     'sidebar_temp_btn',
@@ -1103,7 +1507,7 @@ def _resolve_web_shell_js(
                     f'children:{jsx_v}.jsx("svg",{{width:16,height:16,viewBox:"0 0 24 24",fill:"none",'
                     f'stroke:"currentColor",strokeWidth:1.6,strokeLinecap:"round",children:{jsx_v}.jsx("path",'
                     f'{{d:"M4 7a9 9 0 0 1 5-4 M13 3a9 9 0 0 1 6 3 M21 10a9 9 0 0 1-1 6 M17 19a9 9 0 0 1-9 1L3 21l1-5 '
-                    f'M3 13v-2 M12 8v4l3 2"}})}})}}),(!{col_v}||{ut_v})&&{jsx_v}.jsx("span",{{children:"Temporary chat"}})]}})}}),',
+                    f'M3 13v-2 M12 8v4l3 2"}})}})}}),({show_expr})&&{jsx_v}.jsx("span",{{children:"Temporary chat"}})]}})}}),',
                 )
             )
         except _AnchorError as exc:
@@ -1243,9 +1647,9 @@ def plan_patches(
             k, data = _find_unique_chunk(
                 chunks,
                 'server',
-                lambda b: b'createServeApp' in b and b'createMutationGate' in b and b'attachment-uploads' in b,
+                lambda b: b'"createServeApp"' in b and b'attachment-uploads' in b,
             )
-            resolved_files.append(ResolvedFilePatch('server', k, _resolve_server(data)))
+            resolved_files.append(ResolvedFilePatch('server', k, _resolve_server(data, chunks)))
         except _AnchorError as exc:
             errors.append(f'[core] {exc}')
 
@@ -1253,7 +1657,11 @@ def plan_patches(
             k, data = _find_unique_chunk(
                 chunks,
                 'acpAgent',
-                lambda b: b'isExitPlanMode' in b and b'DAEMON_PERMISSION_CANCEL_REASON_META_KEY' in b,
+                lambda b: (
+                    b'"stopAfterPermissionCancel"' in b
+                    and b'status!=="awaiting_approval"' in b
+                    and b'"proceed_once_and_switch_to_default"' in b
+                ),
             )
             resolved_files.append(ResolvedFilePatch('acpAgent', k, _resolve_acp_agent(data)))
         except _AnchorError as exc:
@@ -1265,7 +1673,11 @@ def plan_patches(
             k, data = _find_unique_chunk(
                 chunks,
                 'session',
-                lambda b: b'buildPermissionSuggestions' in b and b'toolCall.confirmationDetails' in b and b'runNonInteractive' in b,
+                lambda b: (
+                    b'handleOutgoingPermissionRequest(' in b
+                    and b'buildPermissionSuggestions(' in b
+                    and b'processUserMessage(' in b
+                ),
             )
             resolved_files.append(ResolvedFilePatch('session', k, _resolve_session(data)))
         except _AnchorError as exc:
@@ -1275,31 +1687,61 @@ def plan_patches(
             k, data = _find_unique_chunk(
                 chunks,
                 'chunk-attachments',
-                lambda b: b'extractPartsFromUserMessage' in b and b'normalizePartList' in b and b'initialPartList' in b,
+                lambda b: b'emitVisionNotice' in b and b'.prepare(' in b and b'?.parts??' in b,
             )
             resolved_files.append(ResolvedFilePatch('chunk-attachments', k, _resolve_chunk_attachments(data)))
         except _AnchorError as exc:
             errors.append(f'[temp] {exc}')
 
         try:
-            tok_rx = re.compile(rb'export\{[^}]*\bestimateContextTextTokens\b[^}]*\bestimateContentTokens\b[^}]*\}|'
-                                rb'export\{[^}]*\bestimateContentTokens\b[^}]*\bestimateContextTextTokens\b[^}]*\}')
-            k, _ = _find_unique_chunk(chunks, 'chunk-tokens', lambda b: bool(tok_rx.search(b)))
+            tok_hits: list[tuple[str, str, str]] = []
+            for ck, cb in chunks.items():
+                if b'estimateContextTextTokens' not in cb or b'estimateContentTokens' not in cb:
+                    continue
+                t_exp = _resolve_export_alias(cb, 'estimateContextTextTokens')
+                c_exp = _resolve_export_alias(cb, 'estimateContentTokens')
+                if t_exp and c_exp:
+                    tok_hits.append((ck, t_exp, c_exp))
+            if len(tok_hits) != 1:
+                raise _AnchorError(
+                    f"Target file 'chunk-tokens': expected 1 matching chunk, found {len(tok_hits)} ({[x[0] for x in tok_hits[:4]]})"
+                )
+            k, t_exp, c_exp = tok_hits[0]
             server_chunks['tokens'] = Path(k).name
+            server_chunks['tokens_text_export'] = t_exp
+            server_chunks['tokens_content_export'] = c_exp
         except _AnchorError as exc:
             errors.append(f'[temp] {exc}')
 
         try:
-            thr_rx = re.compile(rb'export\{[^}]*\bcomputeThresholds\b[^}]*\}')
-            k, _ = _find_unique_chunk(chunks, 'chunk-thresholds', lambda b: bool(thr_rx.search(b)))
+            thr_hits: list[tuple[str, str]] = []
+            for ck, cb in chunks.items():
+                if b'computeThresholds' not in cb:
+                    continue
+                th_exp = _resolve_export_alias(cb, 'computeThresholds')
+                if th_exp:
+                    thr_hits.append((ck, th_exp))
+            if len(thr_hits) != 1:
+                raise _AnchorError(
+                    f"Target file 'chunk-thresholds': expected 1 matching chunk, found {len(thr_hits)} ({[x[0] for x in thr_hits[:4]]})"
+                )
+            k, th_exp = thr_hits[0]
             server_chunks['thresholds'] = Path(k).name
+            server_chunks['thresholds_export'] = th_exp
         except _AnchorError as exc:
             errors.append(f'[temp] {exc}')
 
     # 5. chunk-permissions + chunk-hooks (alerts)
     if alerts:
         try:
-            k, data = _find_unique_chunk(chunks, 'turn-alert', lambda b: b'const published=entry.events.publish({type:"turn_complete"' in b)
+            k, data = _find_unique_chunk(
+                chunks,
+                'turn-alert',
+                lambda b: (
+                    b'"broadcastTurnComplete"' in b
+                    or b'const published=entry.events.publish({type:"turn_complete"' in b
+                ),
+            )
             resolved_files.append(ResolvedFilePatch('turn-alert', k, _resolve_turn_alert(data)))
         except _AnchorError as exc:
             errors.append(f'[alerts] {exc}')
@@ -1330,7 +1772,7 @@ def plan_patches(
             k_s, data_s = _find_unique_chunk(
                 chunks,
                 'chunk-hooks-supervisor',
-                lambda b: b'SURVIVING_HOOK_SUPERVISOR_SOURCE' in b,
+                lambda b: b"detached: process.platform !== 'win32'" in b,
             )
             hook_supervisor = (k_s, _resolve_chunk_hooks_supervisor(data_s, warnings))
         except _AnchorError as exc:
@@ -1359,7 +1801,7 @@ def plan_patches(
 
 
 def render_server_inc(server_inc_text: str, plan: PatchPlan) -> str:
-    """Rewrite version string and dynamic chunk imports inside chat/server.inc.js."""
+    """Rewrite version string and dynamic chunk imports (with minified export aliases) inside chat/server.inc.js."""
     out = server_inc_text
     if plan.runtime_version and plan.runtime_version != 'unknown':
         ver_lit = json.dumps(plan.runtime_version)
@@ -1371,17 +1813,23 @@ def render_server_inc(server_inc_text: str, plan: PatchPlan) -> str:
         )
     tok_chunk = plan.server_chunks.get('tokens')
     if tok_chunk:
+        t_exp = plan.server_chunks.get('tokens_text_export', 'estimateContextTextTokens')
+        c_exp = plan.server_chunks.get('tokens_content_export', 'estimateContentTokens')
+        t_bind = 'estimateContextTextTokens' if t_exp == 'estimateContextTextTokens' else f'{t_exp}:estimateContextTextTokens'
+        c_bind = 'estimateContentTokens' if c_exp == 'estimateContentTokens' else f'{c_exp}:estimateContentTokens'
         out = re.sub(
-            r"import\('\./chunk-[A-Za-z0-9_-]+\.js'\)(?=;\s*\r?\n\s*const \{computeThresholds\})",
-            lambda _m: f"import('./{tok_chunk}')",
+            r"const \{estimateContextTextTokens,estimateContentTokens\}=await import\('\./chunk-[A-Za-z0-9_-]+\.js'\);",
+            lambda _m: f"const {{{t_bind},{c_bind}}}=await import('./{tok_chunk}');",
             out,
             count=1,
         )
     thr_chunk = plan.server_chunks.get('thresholds')
     if thr_chunk:
+        th_exp = plan.server_chunks.get('thresholds_export', 'computeThresholds')
+        th_bind = 'computeThresholds' if th_exp == 'computeThresholds' else f'{th_exp}:computeThresholds'
         out = re.sub(
-            r"(const \{computeThresholds\}=await )import\('\./chunk-[A-Za-z0-9_-]+\.js'\);",
-            lambda m: f"{m.group(1)}import('./{thr_chunk}');",
+            r"const \{computeThresholds\}=await import\('\./chunk-[A-Za-z0-9_-]+\.js'\);",
+            lambda _m: f"const {{{th_bind}}}=await import('./{thr_chunk}');",
             out,
             count=1,
         )

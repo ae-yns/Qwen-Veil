@@ -1,5 +1,6 @@
 """Run against a patched Qwen runtime's lib/chunks, without a live provider."""
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -13,11 +14,24 @@ def check(chunks):
     web = chunk(b'systemInstruction:/nemo[-_ ]?chonk')
     review = chunk(b'function qLocalPendingPopup')
     turns = chunk(b'"popup","complete",veilHash')
-    extract = web.split('systemInstruction:/nemo', 1)[1].split(',stream:true', 1)[0]
-    extract = '/nemo' + extract
+    tail_anchor = ':"Extract and summarize the requested information from the provided web content. Be concise and accurate. Respond only with the requested information."'
+    start_idx = web.index('systemInstruction:/nemo') + len('systemInstruction:')
+    end_idx = web.index(tail_anchor, start_idx) + len(tail_anchor)
+    extract = web[start_idx:end_idx]
     assert 'veilFetches' not in web and '512-token limit' not in web
     helper = review[review.index('function qLocalPendingPopup'):].split('\n}\n', 1)[0] + '\n}'
-    finish = turns[turns.index('if(!promptCancelled&&(promptResult.stopReason??'):].split('const published=', 1)[0]
+    m_fin = re.search(
+        r'if\(!([A-Za-z_$][\w$]*)&&\(([A-Za-z_$][\w$]*)\.stopReason\?\?"end_turn"\)==="end_turn"&&'
+        r'process\.platform==="win32"&&process\.env\.BASALT_DESKTOP_DUAL_REVIEW==="1"\)\{'
+        r'void import\("node:child_process"\)\.then\(\(\{spawn\}\)=>\{'
+        r'const child=spawn\("[^"]+",\["-I","-B","-X","utf8","-x","[^"]+","popup","complete",'
+        r'veilHash\("sha256"\)\.update\(String\(([A-Za-z_$][\w$]*)\)\)\.digest\("hex"\)\.slice\(0,24\)\],'
+        r'\{windowsHide:true,stdio:"ignore"\}\);child\.on\("error",\(\)=>\{\}\);child\.unref\(\)\}\)\.catch\(\(\)=>\{\}\)\}',
+        turns,
+    )
+    assert m_fin, 'Missing patched turn-complete alert block'
+    canc_v, res_v, sid_v = m_fin.groups()
+    finish = m_fin.group(0)
     test = r"""
 import assert from 'node:assert/strict';
 import {createHash as veilHash} from 'node:crypto';
@@ -49,8 +63,7 @@ qLocalPendingPopup(mediator,record,entry,call,[]);
 assert.equal(children.pop().args.at(-2),"approval");
 qLocalPendingPopup(mediator,record,entry,{_meta:{toolName:"ask_user_question"}},[]);
 assert.equal(children.pop().args.at(-2),"question");
-const sessionId="test";
-async function finish(promptResult,promptCancelled){FINISH await new Promise(resolve=>setImmediate(resolve))}
+async function finish(RES_V,CANC_V){const SID_V="test";FINISH await new Promise(resolve=>setImmediate(resolve))}
 await finish({stopReason:"cancelled"});
 await finish({},true);
 assert.equal(children.length,0);
@@ -63,8 +76,15 @@ assert.equal(children.length,0);
 assert.equal(votes.length,0);
 """
     finish = finish.replace('import("node:child_process")', 'Promise.resolve({spawn:qLocalSpawn})')
-    source = test.replace('EXTRACT', extract).replace('HELPER', helper).replace('FINISH', finish)
-    subprocess.run(['node', '--input-type=module'], input=source.encode(), check=True)
+    source = (
+        test.replace('EXTRACT', extract)
+        .replace('HELPER', helper)
+        .replace('RES_V', res_v)
+        .replace('CANC_V', canc_v)
+        .replace('SID_V', sid_v)
+        .replace('FINISH', finish)
+    )
+    subprocess.run(['node', '--input-type=module'], input=source.encode('utf8'), check=True)
     print('PASS WebFetch, permission fallback and completion', chunks)
 
 
